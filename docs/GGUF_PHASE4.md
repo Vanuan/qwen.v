@@ -15,28 +15,38 @@ converter pre-transforms values.
 | tensor | min | mean | max | evidence | use |
 |---|---|---|---|---|---|
 | `blk.0.ssm_a` | −237.2 | −26.4 | −0.005 | **all < 0** | already **`-exp(A_log)`** |
-| `blk.0.hc_attn_norm` | **−0.59** | 0.91 | 2.32 | has negatives | **raw w → (1+w)** |
-| `blk.0.hc_ffn_norm` | **−0.26** | 0.28 | 0.71 | has negatives | **raw w → (1+w)** |
+| `blk.0.hc_attn_norm` | **−0.59** | 0.91 | 2.32 | has negatives | **folded w (1+w_hf<0)** |
+| `blk.0.hc_ffn_norm` | **−0.26** | 0.28 | 0.71 | has negatives | **folded w (1+w_hf<0)** |
 | `blk.0.ssm_norm` | 0.86 | 0.95 | 1.04 | init-1 gated | **raw w (no +1)** |
-| `blk.3.attn_q_norm` | **+0.85** | 1.30 | 1.73 | min>0, ≈1 | **+1 FOLDED → w** |
-| `blk.3.attn_k_norm` | **+0.18** | 1.29 | 3.02 | min>0, ≈1 | **+1 FOLDED → w** |
-| `blk.3.indexer.q_norm` | **+0.28** | 1.14 | 1.46 | min>0, ≈1 | **+1 FOLDED → w** |
-| `blk.3.indexer.k_norm` | **+0.04** | 1.12 | 1.53 | min>0, ≈1 | **+1 FOLDED → w** |
-| `blk.1.ple_norm_key` | **+0.97** | 1.06 | 2.09 | min>0, ≈1 | **+1 FOLDED → w** |
-| `blk.1.ple_norm_query` | **+0.97** | 1.06 | 2.09 | min>0, ≈1 | **+1 FOLDED → w** |
-| `output_hc_norm` | +1.83 | 4.33 | 6.28 | all large positive | **UNRESOLVED** |
+| `blk.3.attn_q_norm` | **+0.85** | 1.30 | 1.73 | min>0, ≈1 | **folded w** |
+| `blk.3.attn_k_norm` | **+0.18** | 1.29 | 3.02 | min>0, ≈1 | **folded w** |
+| `blk.3.indexer.q_norm` | **+0.28** | 1.14 | 1.46 | min>0, ≈1 | **folded w** |
+| `blk.3.indexer.k_norm` | **+0.04** | 1.12 | 1.53 | min>0, ≈1 | **folded w** |
+| `blk.1.ple_norm_key` | **+0.97** | 1.06 | 2.09 | min>0, ≈1 | **folded w** |
+| `blk.1.ple_norm_query` | **+0.97** | 1.06 | 2.09 | min>0, ≈1 | **folded w** |
+| `output_hc_norm` | +1.83 | 4.33 | 6.28 | folded | **folded w (~3.33+1)** |
 | `blk.0.ssm_conv1d` | −0.069 | 0.003 | 0.144 | [conv_dim][k] | k4 depthwise, no bias |
 
-**Conclusion (changed from the pre-probe draft):** the converter **folds `+1.0`
-into the standard transformer norms** (`attn_{q,k}_norm`, `indexer.{q,k}_norm`,
-`ple_*_norm`) but leaves the **HyperConnection norms raw** (`hc_*_norm` →
-`1+w`), keeps `ssm_norm` raw-gated (w, init 1), and pre-computes
-`ssm_a = -exp(A_log)`. This is exactly the silent divergence the probe was for.
+**Conclusion (confirmed against upstream `conversion/qwen4exp.py` + `src/models/qwen4exp.cpp`):**
+**EVERY GGUF norm is stored as the already-folded `w` and must be applied
+directly with NO runtime `+1`.** The converter adds `+1` to the zero-centered
+norms (`hc_attn_norm`, `hc_ffn_norm`, `output_hc_norm`, `attn_{q,k}_norm`) via
+the inherited `Qwen3NextModel` rule, and explicitly to
+`.ple.norm_{key,query,conv}` and `.indexer.{q,k}_layernorm`; `build_hc_mix` in
+`qwen4exp.cpp` runs `ggml_mul(ggml_rms_norm(x), w_norm)` with zero runtime `+1`.
+The negative `hc_*_norm` values (min −0.59/−0.26) are just trained channels with
+`1 + w_hf < 0`; `output_hc_norm` mean 4.33 ≈ `3.33 + 1` (normal for the final
+pre-`lm_head` norm). `ssm_norm` is the init-1 `RMSNormGated` weight, also used
+directly. So the GGUF rule is uniformly **`out = rms(x) * w`** for all norms.
 
-`output_hc_norm` (mean 4.33, min 1.83) does not fit either pattern cleanly and
-**must be confirmed against llama.cpp's Qwen4 converter (or a HF-vs-GGUF
-statistic) before 4a-2 codes the final HC mixer.** Naively choosing `w` vs
-`1+w` here silently corrupts the lm_head input on every token.
+**Local cross-check (mean):** `qwen4_core.q4e` `blk0.hc_attn_norm` has
+mean ≈ −0.060 (raw `w_hf`); GGUF probe mean ≈ +0.909 → Δ ≈ 0.97 ≈ 1.0,
+consistent with GGUF = `1 + w_hf` and `.q4e` = raw `w_hf`. (Extreme values at a
+naive dense offset didn't line up, so only the mean statistic is used here; the
+upstream converter is authoritative for the rule.)
+
+(The `.q4e` path is different: it stores raw `w_hf` and applies `1+w`; only the
+GGUF loader uses the folded weights directly.)
 
 Note: there is **no separate `output_norm`** — the final pre-head norm is
 `output_hc_norm` inside the final HC mixer; `output.weight` (Q6_K) follows
@@ -53,6 +63,12 @@ directly.
   `[Q|K|V]` only; `attn_qkv_gate = [Q(2048)|K(2048)|V(4096)|Z(4096)]` (Z trailing,
   not convolved). `beta = sigmoid(b)`.
 - Output `RMSNormGated`: `w * rms(o) * silu(z)` (raw w, no +1).
+- **V-head reorder (`_LinearAttentionVReorderBase`):** the converter reorders
+  GDN V-heads from HF grouped `(HK, HV/HK)` to ggml tiled `(HV/HK, HK)` across
+  `attn_qkv_gate` (V & Z rows), `ssm_alpha`, `ssm_beta`, `ssm_a`, `ssm_dt`,
+  `ssm_conv1d` (V channels), and `ssm_out` (columns). So a GGUF V-head `hv`
+  pairs with K-head **`hv % 16`** (not `hv / 2`). Verify locally against
+  `qwen4_core.q4e` `blk.0.ssm_a` head 1 vs head 16 in 4a-3.
 
 ## 1c. (superseded draft below — kept for context)
 
