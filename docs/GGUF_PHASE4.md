@@ -70,7 +70,20 @@ directly.
   pairs with K-head **`hv % 16`** (not `hv / 2`). Verify locally against
   `qwen4_core.q4e` `blk.0.ssm_a` head 1 vs head 16 in 4a-3.
 
-## 1c. (superseded draft below — kept for context)
+## 1d. Kernel convention divergence (blocker for 4a-2)
+
+Our existing norm kernels are `.q4e`-convention and apply `(1.0f + w)`:
+- `qwen4_rmsnorm_f32` and `qwen4_rmsnorm_grouped_f32` (`csrc/aux_sm61.cu`)
+  compute `y = x*rms_scale*(1.0f + w)`.
+- `qwen4_head_norm_rope_f32` likewise applies `(1+w)`.
+
+GGUF weights are **already folded** (`w` = `1 + w_hf`), so reusing these kernels
+would add `+1` a second time and corrupt every norm. **4a-2 must add raw-`w`
+variants** (`qwen4_rmsnorm_raw_f32`, `qwen4_rmsnorm_grouped_raw_f32`, and a
+raw-`w` head-norm for QSA), each 0-spill, and gate them against a numpy ref.
+The `.q4e` path keeps the `(1+w)` kernels unchanged; only the GGUF loader calls
+the raw variants.
+
 
 | tensor(s) | class | forward | apply |
 |---|---|---|---|
