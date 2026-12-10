@@ -213,31 +213,44 @@ static inline float dot1_iq2_xxs(const void *W, const block_q8_K *x, int nb) {
 }
 
 /* ---------------------------------------------------------------- IQ1_M (56 B) */
+// grid values are {-1,0,1}, so sign_epi8(x, grid) == grid*x; the +-0.125 delta is
+// a second sign vector (0xFF per group when qh&8) scaled by 0.125. Both share the
+// per-16 (1+2*sc) integer scale and one per-block d*x.d float multiply.
 static inline float dot1_iq1_m(const void *W, const block_q8_K *x, int nb) {
     const uint8_t *w = (const uint8_t *)W;
+    const __m256i ones = _mm256_set1_epi8(1);
     float acc = 0.0f;
     for (int k = 0; k < nb; k++) {
         const uint8_t *b = w + (size_t)k * 56;
-        const uint8_t *qs = b, *qh = b + 32;
-        const uint8_t *sc = b + 48;
+        const uint8_t *qs = b, *qh = b + 32, *sc = b + 48;
         const uint16_t s0 = iq_ld16(sc, 0), s1 = iq_ld16(sc, 2),
                        s2 = iq_ld16(sc, 4), s3 = iq_ld16(sc, 6);
         const uint16_t dbits = (uint16_t)(((s0 & 0xF000) >> 12) | ((s1 & 0xF000) >> 8) |
                                           ((s2 & 0xF000) >> 4) | (s3 & 0xF000));
         const float d = fp16_to_f32(dbits);
-        float bacc = 0.0f;
-        for (int g = 0; g < 32; g++) {
-            const int qhv = (qh[g >> 1] >> (4 * (g & 1))) & 0xFF;
-            const int idx = qs[g] | ((qhv & 0x07) << 8);
-            const int8_t *gr = iq1s_grid[idx & 2047];
-            const int dot = iq_dot8(gr, x[k].qs + g * 8);
-            const int sum = iq_dot8(iq_ones8, x[k].qs + g * 8);
-            const float delta = (qhv & 0x08) ? -0.125f : 0.125f;
-            const int sidx = g >> 1;
-            const int s3b = (iq_ld16(sc, 2 * (sidx >> 2)) >> (3 * (sidx & 3))) & 0x07;
-            bacc += d * (float)(2 * s3b + 1) * ((float)dot + delta * (float)sum);
+        __m256i ag = _mm256_setzero_si256(), ad = _mm256_setzero_si256();
+        for (int c = 0; c < 8; c++) {
+            int idxv[4]; uint32_t sb = 0;
+            for (int i = 0; i < 4; i++) {
+                const int g = 4 * c + i;
+                const int qhv = (qh[g >> 1] >> (4 * (g & 1))) & 0xFF;
+                idxv[i] = qs[g] | ((qhv & 0x07) << 8);
+                if (qhv & 0x08) sb |= 0xFFu << (8 * i);
+            }
+            const __m128i idx = _mm_setr_epi32(idxv[0], idxv[1], idxv[2], idxv[3]);
+            const __m256i gv = _mm256_i32gather_epi64((const long long *)iq1s_grid, idx, 8);
+            const __m256i xv = _mm256_loadu_si256((const __m256i *)(x[k].qs + 32 * c));
+            const int p0 = 2 * c, p1 = 2 * c + 1;
+            const uint16_t w0 = iq_ld16(sc, 2 * (p0 >> 2)), w1 = iq_ld16(sc, 2 * (p1 >> 2));
+            const short lo = (short)(2 * ((w0 >> (3 * (p0 & 3))) & 7) + 1);
+            const short hi = (short)(2 * ((w1 >> (3 * (p1 & 3))) & 7) + 1);
+            const __m256i svec = _mm256_setr_epi16(lo,lo,lo,lo,lo,lo,lo,lo, hi,hi,hi,hi,hi,hi,hi,hi);
+            ag = _mm256_add_epi32(ag, _mm256_madd_epi16(
+                _mm256_maddubs_epi16(ones, _mm256_sign_epi8(xv, gv)), svec));
+            ad = _mm256_add_epi32(ad, _mm256_madd_epi16(
+                _mm256_maddubs_epi16(ones, _mm256_sign_epi8(xv, iq_sign_vec4(sb))), svec));
         }
-        acc += bacc * x[k].d;
+        acc += d * x[k].d * ((float)iq_hsum(ag) + 0.125f * (float)iq_hsum(ad));
     }
     return acc;
 }
