@@ -131,6 +131,28 @@ qwen4_shared_expert_gate(const uint8_t *__restrict__ w, const int8_t *__restrict
     for (int i = t; i < n; i += blockDim.x) y[i] *= g;
 }
 
+// y[i] *= sigmoid(w . x), with w and x FP32. GGUF's ffn_gate_inp_shexp is F32
+// (not the .q4e Q4_0 SoA form), so the shared-expert gate needs an FP32 dot.
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_shared_expert_gate_f32(const float *__restrict__ w, const float *__restrict__ x,
+                             float *__restrict__ y, int n) {
+    __shared__ float red[32];
+    const int t = threadIdx.x;
+    float acc = 0.0f;
+    for (int i = t; i < n; i += blockDim.x) acc += w[i] * x[i];
+    acc = warp_sum(acc);
+    if ((t & 31) == 0) red[t >> 5] = acc;
+    __syncthreads();
+    if (t == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) s += red[i];
+        red[0] = 1.0f / (1.0f + __expf(-s));
+    }
+    __syncthreads();
+    const float g = red[0];
+    for (int i = t; i < n; i += blockDim.x) y[i] *= g;
+}
+
 extern "C" __global__ void __launch_bounds__(256, 4)
 qwen4_add_residual(const float *__restrict__ a, const float *__restrict__ b,
                    float *__restrict__ y, int n) {

@@ -114,6 +114,9 @@ pub mut:
 	by_name     map[string]int
 	embed       GgufTensorMap
 	routed      []GgufTensorMap
+	routed_names []string
+	routed_types []GgmlType
+	routed_by_name map[string]int
 	skipped_mtp int
 	type_counts map[u32]int
 	gpu_bytes   u64
@@ -223,8 +226,14 @@ pub fn gguf_model_open(path string, drv &CudaDriver, kt &KernelTable) !GgufModel
 		GgufTensorMap{}
 	}
 	mut routed := []GgufTensorMap{}
+	mut routed_names := []string{}
+	mut routed_types := []GgmlType{}
+	mut routed_by_name := map[string]int{}
 	for i in routed_idx {
 		tt := g.tensors[i]
+		routed_by_name[tt.name] = routed.len
+		routed_names << tt.name
+		routed_types << ggml_type_of(tt.gtype)
 		routed << gguf_mmap_tensor(path, &tt)!
 	}
 
@@ -237,6 +246,9 @@ pub fn gguf_model_open(path string, drv &CudaDriver, kt &KernelTable) !GgufModel
 		by_name:     by_name
 		embed:       embed
 		routed:      routed
+		routed_names: routed_names
+		routed_types: routed_types
+		routed_by_name: routed_by_name
 		skipped_mtp: skipped_mtp
 		type_counts: counts
 		gpu_bytes:   weight_bytes
@@ -435,6 +447,18 @@ pub fn (m &GgufModel) gt(name string) !GpuTensor {
 		return error('gguf: missing tensor ${name}')
 	}
 	return m.tensors[m.by_name[name]]
+}
+
+// Host mmap of a routed `_exps.` tensor, plus its ggml_type id.
+fn (m &GgufModel) routed_ptr(name string) !voidptr {
+	if name !in m.routed_by_name {
+		return error('gguf: missing routed tensor ${name}')
+	}
+	return m.routed[m.routed_by_name[name]].ptr
+}
+
+fn (m &GgufModel) routed_gtype(name string) GgmlType {
+	return m.routed_types[m.routed_by_name[name]]
 }
 
 fn gguf_quant(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, x u64, n int,
@@ -781,6 +805,9 @@ fn gguf_qsa_step(drv &CudaDriver, kt &KernelTable, g &GgufQsa, attn_q &GpuTensor
 		g.d8, g.s8, i32(qdim))!
 	gguf_gemv(drv, kt, attn_output, 0, g.q8, g.d8, g.s8, out_ptr, stream)!
 }
+
+fn C.avx2_moe_layer_gguf(pool voidptr, pkt voidptr, gate voidptr, gate_t i32, up voidptr,
+	up_t i32, down voidptr, down_t i32, y voidptr) i32
 
 pub fn (m &GgufModel) free_host() {
 	m.embed.munmap()
@@ -1133,6 +1160,117 @@ fn (mut g GgufPle) inject(drv &CudaDriver, kt &KernelTable, key_t &GpuTensor, va
 		g.gated, h_ptr, hcsz)!
 }
 
+// ------------------------------------------------------------------ MoE
+//
+// F32 router (`ffn_gate_inp`) -> Q8_1 activation in the dispatch packet ->
+// `qwen4_router_top8`, then the shared expert on the GPU runs concurrently with
+// the 6-thread AVX2 routed path. Routed tensors are the split
+// `ffn_{gate,up,down}_exps` mmaps, each with its own ggml_type.
+
+const gguf_moe_packet_bytes = 2624
+
+pub struct GgufMoe {
+pub mut:
+	h_pkt voidptr // dispatch packet (2624)
+	h_y   voidptr // d_model f32 (routed)
+	pool  voidptr
+	ev0   voidptr
+	ev1   voidptr
+	d_pkt  u64
+	logits u64 // 256 f32
+	x_in   u64 // d_model f32
+	sg     u64 // d_ff
+	su     u64 // d_ff
+	smid   u64 // d_ff
+	sdown  u64 // d_model (shared expert output)
+	d_y    u64 // d_model (routed output)
+	out    u64 // d_model
+	q8     u64 // d_ff i8
+	d8     u64 // d_ff/32 f32
+	s8     u64 // d_ff/32 f32
+}
+
+fn gguf_moe_alloc(drv &CudaDriver, threads int) !GgufMoe {
+	pool := C.avx2_moe_pool_create(threads)
+	if pool == voidptr(0) {
+		return error('avx2_moe_pool_create(${threads}) failed')
+	}
+	return GgufMoe{
+		h_pkt:  drv.host_alloc(u64(gguf_moe_packet_bytes), 0)!
+		h_y:    drv.host_alloc(u64(d_model) * 4, 0)!
+		pool:   pool
+		ev0:    drv.event_create()!
+		ev1:    drv.event_create()!
+		d_pkt:  drv.mem_alloc(u64(gguf_moe_packet_bytes))!
+		logits: drv.mem_alloc(256 * 4)!
+		x_in:   drv.mem_alloc(u64(d_model) * 4)!
+		sg:     drv.mem_alloc(u64(d_ff) * 4)!
+		su:     drv.mem_alloc(u64(d_ff) * 4)!
+		smid:   drv.mem_alloc(u64(d_ff) * 4)!
+		sdown:  drv.mem_alloc(u64(d_model) * 4)!
+		d_y:    drv.mem_alloc(u64(d_model) * 4)!
+		out:    drv.mem_alloc(u64(d_model) * 4)!
+		q8:     drv.mem_alloc(u64(d_ff))!
+		d8:     drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
+		s8:     drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
+	}
+}
+
+fn gguf_moe_free(drv &CudaDriver, g &GgufMoe) {
+	drv.host_free(g.h_pkt)
+	drv.host_free(g.h_y)
+	if g.pool != voidptr(0) {
+		C.avx2_moe_pool_destroy(g.pool)
+	}
+	for p in [g.d_pkt, g.logits, g.x_in, g.sg, g.su, g.smid, g.sdown, g.d_y, g.out, g.q8, g.d8,
+		g.s8] {
+		drv.mem_free(p)
+	}
+}
+
+fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, gate_inp &GpuTensor,
+	gate_inp_shexp &GpuTensor, gate_sh &GpuTensor, up_sh &GpuTensor, down_sh &GpuTensor,
+	gp voidptr, gt GgmlType, up voidptr, ut GgmlType, dp voidptr, dt GgmlType, x_ptr u64,
+	out_ptr u64, stream voidptr, dma voidptr) ! {
+	q8 := g.d_pkt
+	d8 := g.d_pkt + u64(d_model)
+	s8 := g.d_pkt + u64(d_model + 256)
+
+	// Router: Q8_1 -> packet, F32 logits, top-8 + normalise.
+	kt.qwen4_quant_q8_1(drv, u32(cdiv(d_model / 32, 256)), 1, 1, 256, 1, 1, 0, stream, x_ptr,
+		q8, d8, s8, i32(d_model))!
+	gguf_gemv(drv, kt, gate_inp, x_ptr, 0, 0, 0, g.logits, stream)!
+	kt.qwen4_router_top8(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.logits, g.d_pkt)!
+
+	// Packet DtoH on dma, then the shared expert on compute overlaps the CPU.
+	drv.event_record(g.ev0, stream)!
+	drv.stream_wait_event(dma, g.ev0)!
+	drv.memcpy_dtoh_async(g.h_pkt, g.d_pkt, u64(gguf_moe_packet_bytes), dma)!
+
+	gguf_gemv(drv, kt, gate_sh, 0, q8, d8, s8, g.sg, stream)!
+	gguf_gemv(drv, kt, up_sh, 0, q8, d8, s8, g.su, stream)!
+	kt.qwen4_swiglu_f32(drv, u32(cdiv(d_ff, 256)), 1, 1, 256, 1, 1, 0, stream, g.sg, g.su,
+		g.smid, d_ff)!
+	kt.qwen4_quant_q8_1(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.smid, g.q8, g.d8, g.s8,
+		i32(d_ff))!
+	gguf_gemv(drv, kt, down_sh, 0, g.q8, g.d8, g.s8, g.sdown, stream)!
+	kt.qwen4_shared_expert_gate_f32(drv, 1, 1, 1, 256, 1, 1, 0, stream, gate_inp_shexp.d_ptr,
+		x_ptr, g.sdown, i32(d_model))!
+
+	// Routed experts on the 6-thread pool; the packet is already on the host.
+	drv.stream_sync(dma)!
+	rc := C.avx2_moe_layer_gguf(g.pool, g.h_pkt, gp, i32(gt.id()), up, i32(ut.id()), dp,
+		i32(dt.id()), g.h_y)
+	if rc != 0 {
+		return error('avx2_moe_layer_gguf rc=${rc}')
+	}
+	drv.memcpy_htod_async(g.d_y, g.h_y, u64(d_model) * 4, dma)!
+	drv.event_record(g.ev1, dma)!
+	drv.stream_wait_event(stream, g.ev1)!
+	kt.qwen4_add_residual(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, g.sdown,
+		g.d_y, out_ptr, d_model)!
+}
+
 // ------------------------------------------------------------------ GDN CLI
 
 pub fn cmd_gguf_gdn(rest []string) {
@@ -1410,4 +1548,104 @@ fn run_gguf_ple_cli(path string, engram_path string, toks []int, out_dir string)
 	gguf_ple_free(&drv, &ple)
 	m.free_host()
 	println('GGUF PLE PASS steps=${toks.len} engram=${ple.has_engram}')
+}
+
+// ------------------------------------------------------------------ MoE CLI
+
+pub fn cmd_gguf_moe(rest []string) {
+	if rest.len < 3 {
+		println('usage: --gguf-moe <file.gguf> <t0,t1,...> <out_dir> [threads]')
+		exit(2)
+	}
+	mut toks := []int{}
+	for s in rest[1].split(',') {
+		toks << s.int()
+	}
+	mut threads := 6
+	if rest.len >= 4 {
+		threads = rest[3].int()
+	}
+	run_gguf_moe_cli(rest[0], toks, rest[2], threads) or {
+		eprintln('GGUF MOE FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_moe_cli(path string, toks []int, out_dir string, threads int) ! {
+	if toks.len == 0 {
+		return error('gguf-moe: empty token list')
+	}
+	println('GGUF MOE')
+	gf := gguf_open(path)!
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut m := gguf_model_open(path, &drv, &kt)!
+	ei := gf.find('token_embd.weight')
+	if ei < 0 {
+		return error('gguf-moe: no token_embd.weight')
+	}
+	m.embed_dim = int(gf.tensors[ei].dims[0])
+	tok_rows := int(gf.tensors[ei].dims[1])
+	for t in toks {
+		if t < 0 || t >= tok_rows {
+			return error('gguf-moe: token ${t} out of range [0, ${tok_rows})')
+		}
+	}
+
+	gate_inp := m.gt('blk.0.ffn_gate_inp.weight')!
+	gate_inp_shexp := m.gt('blk.0.ffn_gate_inp_shexp.weight')!
+	gate_sh := m.gt('blk.0.ffn_gate_shexp.weight')!
+	up_sh := m.gt('blk.0.ffn_up_shexp.weight')!
+	down_sh := m.gt('blk.0.ffn_down_shexp.weight')!
+	gp := m.routed_ptr('blk.0.ffn_gate_exps.weight')!
+	gt := m.routed_gtype('blk.0.ffn_gate_exps.weight')
+	up := m.routed_ptr('blk.0.ffn_up_exps.weight')!
+	ut := m.routed_gtype('blk.0.ffn_up_exps.weight')
+	dp := m.routed_ptr('blk.0.ffn_down_exps.weight')!
+	dt := m.routed_gtype('blk.0.ffn_down_exps.weight')
+
+	moe := gguf_moe_alloc(&drv, threads)!
+	stream := drv.stream_create()!
+	dma := drv.stream_create()!
+
+	h_xs := drv.host_alloc(u64(toks.len * d_model) * 4, 0)!
+	h_outs := drv.host_alloc(u64(toks.len * d_model) * 4, 0)!
+	h_pkts := drv.host_alloc(u64(toks.len * gguf_moe_packet_bytes), 0)!
+	for step, tok in toks {
+		m.embed_row(tok, unsafe { &f32(u64(h_xs) + u64(step * d_model) * 4) })
+	}
+	for step, _ in toks {
+		drv.memcpy_htod_async(moe.x_in, unsafe { voidptr(u64(h_xs) + u64(step * d_model) * 4) },
+			u64(d_model) * 4, stream)!
+		gguf_moe_step(&drv, &kt, &moe, &gate_inp, &gate_inp_shexp, &gate_sh, &up_sh,
+			&down_sh, gp, gt, up, ut, dp, dt, moe.x_in, moe.out, stream, dma)!
+		drv.memcpy_dtoh_async(unsafe { voidptr(u64(h_outs) + u64(step * d_model) * 4) },
+			moe.out, u64(d_model) * 4, stream)!
+		// the step drained the packet DtoH; copy it into this step's slot
+		sp := unsafe { &u8(moe.h_pkt) }
+		dstp := unsafe { &u8(u64(h_pkts) + u64(step * gguf_moe_packet_bytes)) }
+		for i in 0 .. gguf_moe_packet_bytes {
+			unsafe {
+				dstp[i] = sp[i]
+			}
+		}
+	}
+	drv.stream_sync(stream)!
+
+	os.mkdir_all(out_dir) or { return error('mkdir ${out_dir}: ${err}') }
+	for step in 0 .. toks.len {
+		_ = C.qw4_write_file('${out_dir}/out_${step}.f32'.str,
+			unsafe { voidptr(u64(h_outs) + u64(step * d_model) * 4) }, u64(d_model) * 4)
+		_ = C.qw4_write_file('${out_dir}/pkt_${step}.bin'.str,
+			unsafe { voidptr(u64(h_pkts) + u64(step * gguf_moe_packet_bytes)) },
+			u64(gguf_moe_packet_bytes))
+	}
+	gguf_moe_free(&drv, &moe)
+	drv.host_free(h_xs)
+	drv.host_free(h_outs)
+	drv.host_free(h_pkts)
+	m.free_host()
+	println('GGUF MOE PASS steps=${toks.len} threads=${threads}')
 }

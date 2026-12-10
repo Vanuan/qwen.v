@@ -1204,3 +1204,141 @@ def test_gguf_ple_forward(vbin, tmp_path):
         got = np.fromfile(out / f"H_{i}.f32", dtype=np.float32)
         want = np.tile(emb[tok].astype(np.float64), 4)
         assert _cos(got, want) >= 0.999999, (i, _cos(got, want))
+
+
+# ---------------------------------------------------- Phase 4a-6: MoE
+
+
+def _moe_model(rng, path, gt, ut, dt, emb, toks, nex=8):
+    """Build a synthetic GGUF MoE layer with 8 activated experts of mixed IQ types."""
+    from gguf.quants import dequantize
+    D, DFF = 2048, 512
+    NTOK = emb.shape[0]
+
+    trips, W = [], {}
+
+    def add(name, dims, gid, raw, dval):
+        trips.append((name, dims, gid, raw))
+        W[name] = dval
+
+    bits = (emb.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    add("token_embd.weight", [D, NTOK], 30, bits.tobytes(), emb.astype(np.float64))
+
+    # Router: force top-8 = experts 0..7 (columns 8..255 are zero), with distinct
+    # positive logits so ids/order are stable and weights differ per expert.
+    u = emb[toks].sum(0).astype(np.float64)
+    u /= np.linalg.norm(u)
+    Wr = np.zeros((256, D), np.float64)
+    for e in range(nex):
+        Wr[e] = (e + 1) * 4.0 * u
+    add("blk.0.ffn_gate_inp.weight", [D, 256], 0, Wr.astype(np.float32).tobytes(),
+        Wr.astype(np.float64))
+
+    wg = (0.1 * rng.standard_normal(D)).astype(np.float32)
+    add("blk.0.ffn_gate_inp_shexp.weight", [D], 0, wg.tobytes(), wg.astype(np.float64))
+
+    for nm, nin, nout in (("gate", D, DFF), ("up", D, DFF), ("down", DFF, D)):
+        raw, deq = _mk_q8_0_ctrl(rng, nin, nout, 0.006)
+        add(f"blk.0.ffn_{nm}_shexp.weight", [nin, nout], 8, raw, deq)
+
+    from test_avx2_moe import _finite_iq, IQ_BB
+    gb = nex * DFF * (D // 256)
+    db = nex * D * (DFF // 256)
+    for nm, gid, nblk, shape in (("gate", gt, gb, (nex, DFF, D)),
+                                 ("up", ut, gb, (nex, DFF, D)),
+                                 ("down", dt, db, (nex, D, DFF))):
+        raw = _finite_iq(rng, gid, nblk)
+        deq = dequantize(np.frombuffer(raw, np.uint8).reshape(-1, IQ_BB[gid]),
+                         gguf.GGMLQuantizationType(gid)).astype(np.float64).reshape(shape)
+        dims = [D, DFF, nex] if nm != "down" else [DFF, D, nex]
+        add(f"blk.0.ffn_{nm}_exps.weight", dims, gid, raw, deq)
+
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+    ]
+    write_gguf_with_data(path, trips, kvs)
+    return W
+
+
+def _moe_ref(W, x):
+    from test_avx2_moe import _iq_q8_1, _iq_q8_k, _iq_q8k_deq
+    D = 2048
+    x = np.asarray(x, dtype=np.float64)
+    logits = W["blk.0.ffn_gate_inp.weight"] @ x
+    ids = np.argsort(-logits)[:8]
+    mx = logits[ids[0]]
+    p = np.exp(logits[ids] - mx)
+    p = p / p.sum()
+    q8x, d8x = _iq_q8_1(x.astype(np.float32))
+    xf = (d8x.repeat(32) * q8x.astype(np.float32)).astype(np.float32)
+    sg = W["blk.0.ffn_gate_shexp.weight"] @ xf
+    su = W["blk.0.ffn_up_shexp.weight"] @ xf
+    mid = (sg / (1.0 + np.exp(-sg))) * su
+    q8m, d8m = _iq_q8_1(mid.astype(np.float32))
+    midf = (d8m.repeat(32) * q8m.astype(np.float32)).astype(np.float32)
+    sdown = W["blk.0.ffn_down_shexp.weight"] @ midf
+    g = 1.0 / (1.0 + np.exp(-(W["blk.0.ffn_gate_inp_shexp.weight"] @ x)))
+    sdown = sdown * g
+    xa = _iq_q8k_deq(_iq_q8_k(xf))
+    Wg = W["blk.0.ffn_gate_exps.weight"]
+    Wu = W["blk.0.ffn_up_exps.weight"]
+    Wd = W["blk.0.ffn_down_exps.weight"]
+    y = np.zeros(D, np.float64)
+    for e, w in zip(ids, p):
+        gg = Wg[e] @ xa
+        uu = Wu[e] @ xa
+        mid_e = (gg / (1.0 + np.exp(-gg))) * uu
+        mide = _iq_q8k_deq(_iq_q8_k(mid_e.astype(np.float32)))
+        y += w * (Wd[e] @ mide)
+    return sdown + y, ids.astype(np.uint16), p
+
+
+def test_gguf_moe_forward(vbin, tmp_path):
+    rng = np.random.default_rng(53)
+    D, NTOK = 2048, 8
+    toks = [0, 1, 2, 3, 4]
+    _raw, emb = _bf16_raw(rng, D, NTOK)
+    cases = [(22, 18, 21), (29, 22, 21)]
+    for ci, (gt, ut, dt) in enumerate(cases):
+        model = tmp_path / f"moe{ci}.gguf"
+        W = _moe_model(rng, model, gt, ut, dt, emb, toks)
+        outs = []
+        for th in (6, 1):
+            out = tmp_path / f"out{ci}_{th}"
+            r = _run(vbin, "--gguf-moe", str(model), ",".join(map(str, toks)), str(out), str(th))
+            txt = r.stdout + r.stderr
+            if r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt):
+                pytest.skip(txt.strip().splitlines()[-1] if txt.strip() else "skip")
+            assert r.returncode == 0, txt
+            assert "GGUF MOE PASS" in txt, txt
+            outs.append(out)
+        o6, o1 = outs
+        cs = []
+        for i in range(len(toks)):
+            got = np.fromfile(o6 / f"out_{i}.f32", dtype=np.float32)
+            ref, ids, pw = _moe_ref(W, emb[toks[i]])
+            c = _cos(got, ref)
+            cs.append(c)
+            pkt = np.fromfile(o6 / f"pkt_{i}.bin", dtype=np.uint8)
+            gids = pkt[2592:2608].view(np.uint16)
+            gw = pkt[2560:2592].view(np.float32)
+            assert np.array_equal(gids, ids), (ci, i, gids, ids)
+            assert np.allclose(gw, pw, atol=2e-5), (ci, i, gw, pw)
+        print(f"  MoE case {ci} ({gt},{ut},{dt}) step cos:", [f"{c:.6f}" for c in cs])
+        assert min(cs) >= 0.9999, (ci, cs)
+        # 1T and 6T must be bit-identical.
+        for i in range(len(toks)):
+            a = np.fromfile(o6 / f"out_{i}.f32", dtype=np.float32)
+            b = np.fromfile(o1 / f"out_{i}.f32", dtype=np.float32)
+            assert np.array_equal(a, b), (ci, i, "1T != 6T")
+
+    # determinism on the last model
+    outd = tmp_path / "det"
+    r = _run(vbin, "--gguf-moe", str(model), ",".join(map(str, toks)), str(outd), "6")
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    for i in range(len(toks)):
+        a = np.fromfile(outs[0] / f"out_{i}.f32", dtype=np.float32)
+        b = np.fromfile(outd / f"out_{i}.f32", dtype=np.float32)
+        assert np.array_equal(a, b), (i, "repeat differs")

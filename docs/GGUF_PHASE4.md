@@ -191,6 +191,25 @@ From `Qwen4MoeTextGatedDeltaNet.forward`:
   dequantises the Q8_1 packet to f32 for the BF16 projections; no Engram file
   is a clean no-op.
 
+## 4c. MoE — audited
+
+- Per layer: `ffn_gate_inp.weight [2048,256]` **F32** and
+  `ffn_gate_inp_shexp.weight [2048]` **F32**; shared expert
+  `ffn_{gate,up}_shexp [2048,512]` and `ffn_down_shexp [512,2048]` at Q8_0 or
+  Q4_K; routed `ffn_{gate,up}_exps [2048,512,256]` and
+  `ffn_down_exps [512,2048,256]` at Q4_K / IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S /
+  IQ2_S (gate/up also IQ1_M).
+- `qwen4_router_top8` takes 256 FP32 logits directly (softmax-over-top8 with the
+  denominator canceling equals softmax-over-256 → top-8 → renormalise). The
+  packet's Q8_1 activation is pre-filled by `qwen4_quant_q8_1` into
+  `pkt.x_q8 / pkt.d8 / pkt.s8` (same offsets), so the F32 router GEMV and the
+  split IQ path agree on the activation.
+- `qwen4_shared_expert_gate` is Q4_0-SoA specific; GGUF's gate weight is F32, so
+  a new `qwen4_shared_expert_gate_f32(w, x, y, n)` does `y *= sigmoid(w·x)`
+  (matching `ggml_mul(ffn_shexp, sigmoid(build_lora_mm(gate_inp_shexp, cur)))`).
+- Routed experts run through `avx2_moe_layer_gguf(pool, pkt, gate,gt, up,ut,
+  down,dt, y)` over the host mmaps; each projection carries its own ggml_type.
+
 ## 5. Remaining tensor map facts (from the table)
 
 - All norm weights, `ssm_a`, `ssm_dt.bias`, `ssm_conv1d`, `ffn_gate_inp`,
@@ -278,3 +297,17 @@ downloaded.
   NumPy replay (`cos ≈ 0.99999` for Q4_0, `1.000000` for Q8_0) and verifying the
   no-Engram path leaves `H` unchanged. Caught the same async staging-reuse race
   (reused `h_x` while its HtoD was in flight), fixed with a stream drain.
+
+**4a-6 (MoE) is implemented:**
+- `src/gguf_model.v`: `GgufMoe`, `gguf_moe_step`, `--gguf-moe`, plus routed-mmap
+  name/type lookup (`routed_ptr` / `routed_gtype`). The F32 router → packet Q8_1
+  → `router_top8`, then the GPU shared expert (Q8_0/Q4_K + `swiglu_f32` +
+  `shared_expert_gate_f32`) overlaps the 6-thread `avx2_moe_layer_gguf` over the
+  routed `_exps.` mmaps; 8 KiB `y` HtoD + residual add.
+- Gate: `test_gguf_moe_forward` runs 5 tokens with mixed `gate=IQ2_S` /
+  `up=IQ3_XXS` / `down=IQ3_S` and a second `gate=IQ1_M` / `up=IQ2_S` /
+  `down=IQ3_S` case against a NumPy replay (`cos = 1.000000` every step),
+  asserts top-8 ids/weights match the packet, that 1-thread and 6-thread pools
+  are bit-identical, and that repeats are deterministic. (The synthetic model
+  uses 8 routed experts so the router's top-8 stays in range; the kernels are
+  expert-count agnostic and the real file has 256.)

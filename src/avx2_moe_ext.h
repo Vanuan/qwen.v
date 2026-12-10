@@ -28,6 +28,13 @@ int avx2_moe_layer(avx2_moe_pool_t *pool, int quant, const void *layer_experts,
 int avx2_moe_layer_n(avx2_moe_pool_t *pool, int quant, const void *layer_experts,
                      const void *pkt, float *y_delta, int n_active);
 
+// Split-projection GGUF MoE: gate/up/down are three separate tensors, each with
+// its own ggml_type id (IQ* routed types).
+int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const void *pkt,
+                        const void *gate, int gate_t,
+                        const void *up, int up_t,
+                        const void *down, int down_t, float *y);
+
 int avx2_moe_copy(avx2_moe_pool_t *pool, void *dst, const void *src,
                   size_t n, int use_nt_stores, int max_threads);
 

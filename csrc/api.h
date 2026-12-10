@@ -239,6 +239,10 @@ QW4_KERNEL void qwen4_rmsnorm_grouped_f32(const float *x, const float *w,
 QW4_KERNEL void qwen4_shared_expert_gate(const uint8_t *w, const int8_t *q8,
                                          const float *d8, float *y, int n);
 
+// y[i] *= sigmoid(w . x) for FP32 weights (GGUF ffn_gate_inp_shexp).
+QW4_KERNEL void qwen4_shared_expert_gate_f32(const float *w, const float *x,
+                                             float *y, int n);
+
 QW4_KERNEL void qwen4_add_residual(const float *a, const float *b, float *y,
                                    int n);
 
