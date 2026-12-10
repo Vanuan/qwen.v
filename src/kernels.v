@@ -51,6 +51,8 @@ pub mut:
 	fn_qwen4_shared_expert_gate voidptr
 	fn_qwen4_add_residual voidptr
 	fn_qwen4_swiglu_f32 voidptr
+	fn_qwen4_silu_scale voidptr
+	fn_qwen4_sigmoid_scale voidptr
 	fn_qwen4_argmax_f32 voidptr
 	fn_qwen4_zero_f32 voidptr
 	fn_qwen4_stream_bw voidptr
@@ -102,6 +104,8 @@ pub fn (mut kt KernelTable) resolve(drv &CudaDriver) ! {
 	kt.fn_qwen4_shared_expert_gate = drv.get_func('qwen4_shared_expert_gate')!
 	kt.fn_qwen4_add_residual = drv.get_func('qwen4_add_residual')!
 	kt.fn_qwen4_swiglu_f32 = drv.get_func('qwen4_swiglu_f32')!
+	kt.fn_qwen4_silu_scale = drv.get_func('qwen4_silu_scale')!
+	kt.fn_qwen4_sigmoid_scale = drv.get_func('qwen4_sigmoid_scale')!
 	kt.fn_qwen4_argmax_f32 = drv.get_func('qwen4_argmax_f32')!
 	kt.fn_qwen4_zero_f32 = drv.get_func('qwen4_zero_f32')!
 	kt.fn_qwen4_stream_bw = drv.get_func('qwen4_stream_bw')!
@@ -969,6 +973,40 @@ pub fn (kt &KernelTable) qwen4_swiglu_f32(drv &CudaDriver, gx u32, gy u32, gz u3
 		kernel_params[3] = voidptr(&a3)
 	}
 	drv.launch_kernel(kt.fn_qwen4_swiglu_f32, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
+// qwen4_silu_scale(x, y, n, scale)
+pub fn (kt &KernelTable) qwen4_silu_scale(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, x u64, y u64, n i32, scale f32) ! {
+	mut a0 := x
+	mut a1 := y
+	mut a2 := n
+	mut a3 := scale
+	mut kernel_params := unsafe { [4]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+	}
+	drv.launch_kernel(kt.fn_qwen4_silu_scale, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
+// qwen4_sigmoid_scale(x, y, n, in_scale, out_scale)
+pub fn (kt &KernelTable) qwen4_sigmoid_scale(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, x u64, y u64, n i32, in_scale f32, out_scale f32) ! {
+	mut a0 := x
+	mut a1 := y
+	mut a2 := n
+	mut a3 := in_scale
+	mut a4 := out_scale
+	mut kernel_params := unsafe { [5]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+		kernel_params[4] = voidptr(&a4)
+	}
+	drv.launch_kernel(kt.fn_qwen4_sigmoid_scale, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
 }
 
 // qwen4_argmax_f32(x, out, n)

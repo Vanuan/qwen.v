@@ -151,6 +151,25 @@ qwen4_swiglu_f32(const float *__restrict__ g, const float *__restrict__ u,
     if (i < n) y[i] = silu(g[i]) * u[i];
 }
 
+// y[i] = silu(x[i] * scale). The GGUF HC down projection folds the reference
+// `silu(down / hc_count)` into a generic post-op so it can reuse gguf_gemv.
+// In-place (x == y) is safe.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_silu_scale(const float *__restrict__ x, float *__restrict__ y, int n,
+                 float scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = silu(x[i] * scale);
+}
+
+// y[i] = out_scale * sigmoid(x[i] * in_scale). Covers the GGUF HC up projection
+// (sigmoid) and the fused injection logits (2 * sigmoid(logit / hc_count)).
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_sigmoid_scale(const float *__restrict__ x, float *__restrict__ y, int n,
+                    float in_scale, float out_scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = out_scale / (1.0f + __expf(-x[i] * in_scale));
+}
+
 // Read-only streaming ceiling: xor-accumulate uint4 words; the conditional
 // store is data-dependent so ptxas keeps every load, and it is never taken.
 extern "C" __global__ void __launch_bounds__(256, 4)

@@ -477,3 +477,158 @@ def test_gguf_model_load_dispatch(vbin, tmp_path):
         act = x.astype(np.float64) if gid in (0, 30) else _q8_1_dev(x).astype(np.float64)
         c = _cos(y, deq @ act)
         assert c >= 0.9999, (name, c)
+
+
+# ---------------------------------------------------- Phase 4a-2: HC + head
+
+
+def _silu(x):
+    return x / (1.0 + np.exp(np.clip(-x, -700.0, 700.0)))
+
+
+def _sigmoid(x):
+    return 1.0 / (1.0 + np.exp(np.clip(-x, -700.0, 700.0)))
+
+
+def _grouped_rms(x, w, group, eps=1e-6):
+    x = np.asarray(x, dtype=np.float64)
+    y = np.empty_like(x)
+    for g in range(x.size // group):
+        s = x[g * group:(g + 1) * group]
+        rms = 1.0 / np.sqrt(np.mean(s * s) + eps)
+        y[g * group:(g + 1) * group] = s * rms * w[g * group:(g + 1) * group]
+    return y
+
+
+def _ref_hc_chain(dq, emb, hc=4):
+    """Reference for gguf_forward_hc_head: two HC mixers + final mixer + head."""
+    D = emb.size
+    H = np.tile(emb.astype(np.float64), hc)
+
+    def hc_pre(tag):
+        xn = _grouped_rms(H, dq[f"blk.0.hc_{tag}_norm.weight"], D)
+        q = _q8_1_dev(xn).astype(np.float64)
+        out = dq[f"blk.0.hc_{tag}_down_inject.weight"] @ q  # [LR+4]
+        down, injl = out[:256], out[256:]
+        mid = _silu(down / hc)
+        qm = _q8_1_dev(mid).astype(np.float64)
+        u = _sigmoid(dq[f"blk.0.hc_{tag}_up.weight"] @ qm)
+        inj = 2.0 * _sigmoid(injl / hc)
+        mixed = (u.reshape(hc, D) * xn.reshape(hc, D)).mean(0)
+        return inj, mixed
+
+    inj, mixed = hc_pre("attn")
+    H = H + (inj[:, None] * mixed[None, :]).reshape(-1)
+    inj, mixed = hc_pre("ffn")
+    H = H + (inj[:, None] * mixed[None, :]).reshape(-1)
+
+    xn = _grouped_rms(H, dq["output_hc_norm.weight"], D)
+    down = dq["output_hc_down.weight"] @ xn
+    mid = _silu(down / hc)
+    u = _sigmoid(dq["output_hc_up.weight"] @ mid)
+    fout = (u.reshape(hc, D) * xn.reshape(hc, D)).mean(0)
+    logits = dq["output.weight"] @ _q8_1_dev(fout).astype(np.float64)
+    return fout, logits
+
+
+def _bf16_raw(rng, n_in, n_out):
+    Wf = (rng.standard_normal((n_out, n_in)) * 0.1).astype(np.float32)
+    bits = (Wf.view(np.uint32) >> 16).astype(np.uint16)
+    raw = bits.tobytes()
+    deq = ((bits.astype(np.uint32) << 16).view(np.float32)).astype(np.float64)
+    return raw, deq
+
+
+def _f32_raw(rng, n):
+    Wf = (rng.standard_normal(n) * 0.1).astype(np.float32)
+    return Wf.tobytes(), Wf.astype(np.float64)
+
+
+def test_gguf_hc_head_forward(vbin, tmp_path):
+    """GGUF HC mixers + final mixer + Q6_K head must match an independent ref.
+
+    Exercises the boot-time norm unfold (synthetic norms are stored folded, i.e.
+    `w = 1 + w_hf`), the fused `hc_*_down_inject [256 | 4]` split, both fused-Q8_0
+    and BF16 GEMV paths, and the head, all through `gguf_forward_hc_head`.
+    """
+    from gguf.quants import dequantize
+
+    rng = np.random.default_rng(7)
+    D, LR = 2048, 256
+    HCN = D * 4
+    VOCAB = 112
+    NTOK = 8
+
+    trips = []  # (name, [n_in,n_out], gid, raw)
+    dq = {}
+
+    def add(name, dims, gid, raw, dval):
+        trips.append((name, dims, gid, raw))
+        dq[name] = dval
+
+    emb_t, emb_d = _bf16_raw(rng, D, NTOK)
+    add("token_embd.weight", [D, NTOK], 30, emb_t, emb_d)
+
+    for tag in ("attn", "ffn"):
+        # norm stored folded (random around 1.0)
+        nr, nd = _f32_raw(rng, HCN)
+        nd = nd + 1.0  # folded: w = 1 + w_hf
+        nr = nd.astype(np.float32).tobytes()
+        add(f"blk.0.hc_{tag}_norm.weight", [HCN], 0, nr, nd)
+        # fused down+inject [HCN, 260] Q8_0
+        r = _mk_quant(rng, 8, HCN, LR + 4)
+        add(f"blk.0.hc_{tag}_down_inject.weight", [HCN, LR + 4], 8, r,
+            dequantize(np.frombuffer(bytes(r), np.uint8).reshape(LR + 4, -1),
+                       gguf.GGMLQuantizationType(8)).astype(np.float64))
+        # up [256, 8192] Q8_0
+        r = _mk_quant(rng, 8, LR, HCN)
+        add(f"blk.0.hc_{tag}_up.weight", [LR, HCN], 8, r,
+            dequantize(np.frombuffer(bytes(r), np.uint8).reshape(HCN, -1),
+                       gguf.GGMLQuantizationType(8)).astype(np.float64))
+
+    nr, nd = _f32_raw(rng, HCN)
+    nd = nd + 4.0
+    add("output_hc_norm.weight", [HCN], 0, nd.astype(np.float32).tobytes(), nd)
+    r, d = _bf16_raw(rng, HCN, LR)
+    add("output_hc_down.weight", [HCN, LR], 30, r, d)
+    r, d = _bf16_raw(rng, LR, HCN)
+    add("output_hc_up.weight", [LR, HCN], 30, r, d)
+    r = _mk_quant(rng, 14, D, VOCAB)
+    add("output.weight", [D, VOCAB], 14, r,
+        dequantize(np.frombuffer(bytes(r), np.uint8).reshape(VOCAB, -1),
+                   gguf.GGMLQuantizationType(14)).astype(np.float64))
+
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+    ]
+    p = tmp_path / "hc.gguf"
+    write_gguf_with_data(p, trips, kvs)
+
+    out1 = tmp_path / "run1"
+    r = _run(vbin, "--gguf-hc", str(p), "3", str(out1))
+    out = r.stdout + r.stderr
+    if r.returncode != 0 and ("CUDA" in out or "cuInit" in out or "cuMemAlloc" in out
+                              or "cuMemGetInfo" in out):
+        pytest.skip(out.strip().splitlines()[-1] if out.strip() else "no CUDA device")
+    assert r.returncode == 0, out
+    assert "GGUF HC PASS" in out, out
+
+    fout = np.fromfile(out1 / "hc_out.f32", dtype=np.float32)
+    logits = np.fromfile(out1 / "logits.f32", dtype=np.float32)
+    assert fout.size == D and logits.size == VOCAB, (fout.size, logits.size)
+
+    emb = dq["token_embd.weight"][3]
+    rf, rl = _ref_hc_chain(dq, emb)
+    cf = _cos(fout, rf)
+    cl = _cos(logits, rl)
+    print(f"  GGUF HC: hc_out cos={cf:.7f}  logits cos={cl:.7f}")
+    assert cf >= 0.9999, ("hc_out cos", cf)
+    assert cl >= 0.9999, ("logits cos", cl)
+
+    # Determinism: an identical repeat run must be bit-identical.
+    out2 = tmp_path / "run2"
+    r2 = _run(vbin, "--gguf-hc", str(p), "3", str(out2))
+    assert r2.returncode == 0, (r2.stdout + r2.stderr)
+    l2 = np.fromfile(out2 / "logits.f32", dtype=np.float32)
+    assert np.array_equal(logits, l2), "logits differ between identical runs"

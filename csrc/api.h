@@ -239,6 +239,11 @@ QW4_KERNEL void qwen4_add_residual(const float *a, const float *b, float *y,
 QW4_KERNEL void qwen4_swiglu_f32(const float *g, const float *u, float *y,
                                  int n);
 
+// y = silu(x * scale); y = out_scale * sigmoid(x * in_scale). GGUF HC post-ops.
+QW4_KERNEL void qwen4_silu_scale(const float *x, float *y, int n, float scale);
+QW4_KERNEL void qwen4_sigmoid_scale(const float *x, float *y, int n,
+                                    float in_scale, float out_scale);
+
 QW4_KERNEL void qwen4_argmax_f32(const float *x, int *out, int n);
 
 // y[0..n) = 0 (used to clear the GPU MoE scatter accumulator).

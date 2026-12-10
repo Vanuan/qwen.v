@@ -70,7 +70,7 @@ directly.
   pairs with K-head **`hv % 16`** (not `hv / 2`). Verify locally against
   `qwen4_core.q4e` `blk.0.ssm_a` head 1 vs head 16 in 4a-3.
 
-## 1d. Kernel convention divergence (blocker for 4a-2)
+## 1d. Norm convention divergence — resolved by boot-time unfold (4a-2)
 
 Our existing norm kernels are `.q4e`-convention and apply `(1.0f + w)`:
 - `qwen4_rmsnorm_f32` and `qwen4_rmsnorm_grouped_f32` (`csrc/aux_sm61.cu`)
@@ -78,11 +78,19 @@ Our existing norm kernels are `.q4e`-convention and apply `(1.0f + w)`:
 - `qwen4_head_norm_rope_f32` likewise applies `(1+w)`.
 
 GGUF weights are **already folded** (`w` = `1 + w_hf`), so reusing these kernels
-would add `+1` a second time and corrupt every norm. **4a-2 must add raw-`w`
-variants** (`qwen4_rmsnorm_raw_f32`, `qwen4_rmsnorm_grouped_raw_f32`, and a
-raw-`w` head-norm for QSA), each 0-spill, and gate them against a numpy ref.
-The `.q4e` path keeps the `(1+w)` kernels unchanged; only the GGUF loader calls
-the raw variants.
+would add `+1` a second time and corrupt every norm. **Resolution: unfold at load
+(no new norm kernels).** During `gguf_model_open`'s streaming loop, every folded
+1D F32 norm (`hc_{attn,ffn}_norm`, `output_hc_norm`, `attn_{q,k}_norm`,
+`indexer.{q,k}_norm`, `ple_norm_{key,query,conv}`; **not** `ssm_norm`) is read
+into pinned staging and has `1.0f` subtracted before `cuMemcpyHtoD`. The existing
+`(1+w)` kernels then reconstruct the exact GGUF `w`. `ssm_a` (stored
+`-exp(A_log)`, all-negative) is transformed to `A_log = logf(-ssm_a)` on the same
+path, so `qwen4_gdn_gates`'s `-exp(a_log)` works verbatim in 4a-3. Error is
+`~1e-7` (`cos = 1.0000000`). The cubin is untouched; `.q4e` keeps `(1+w)`.
+
+Two small elementwise post-ops were added (`qwen4_silu_scale`,
+`qwen4_sigmoid_scale`) so the fused GGUF `hc_*_down_inject` (`[256 down | 4
+inject]`) can reuse `gguf_gemv` instead of the Q4_0-specific `qwen4_hc_down/up`.
 
 
 | tensor(s) | class | forward | apply |
@@ -177,9 +185,21 @@ CLI: `--gguf-gen`, `--gguf-serve`, `--gguf-profile`; VmSwap from
 
 ## 7. Status
 
-Phase 4a **Step 1 (this audit) is complete and committed.** The forward-pass
-code (Step 2) and the synthetic NumPy end-to-end parity gate (Step 3) are the
-next increment: they are a multi-stage wiring effort across all five layer
-types and must be built incrementally (GDN-only → QSA-only → PLE → MoE → full)
-with per-stage parity before the full 40-layer gate, rather than one large
-unverified commit. No artifacts were deleted or downloaded.
+Phase 4a **Step 1 (this audit) is complete and committed.**
+
+**4a-2 (HC pre/post + BF16 embed + final HC + Q6_K head) is implemented:**
+- Boot-time norm unfold + `ssm_a` re-log in `gguf_model_open` (section 1d).
+- `src/gguf_model.v`: `GgufScratch`, `embed_row_broadcast` (repeat, not tile),
+  `gguf_hc_pre`, `gguf_hc_post`, `gguf_hc_final`, `gguf_head`, plus the
+  `--gguf-hc <file.gguf> <token> <out_dir>` diagnostic.
+- Fused `hc_*_down_inject` is projected once to 260 rows; `[0:256]` gets
+  `silu(·/4)`, `[256:260]` gets `2*sigmoid(·/4)` — matching
+  `Qwen4MoeTextGatedResidual.forward`.
+- Gate: `tools/tests/test_gguf.py::test_gguf_hc_head_forward` builds a synthetic
+  GGUF (BF16 embed, folded F32 norms, Q8_0 down_inject/up, BF16 final down/up,
+  Q6_K head) and verifies `hc_out` and `logits` against an independent NumPy
+  replay (`cos = 1.0000000`), plus bit-identical repeat-run determinism.
+
+The remaining 4a increments (GDN-only → QSA-only → PLE → MoE → full 40-layer)
+still build incrementally with per-stage parity. No artifacts were deleted or
+downloaded.

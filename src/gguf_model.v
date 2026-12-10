@@ -7,6 +7,7 @@
 // `_exps.`) are mmap'd read-only; `blk.40.*` (MTP) is skipped.
 module main
 
+import math
 import os
 
 pub enum GgmlType {
@@ -195,7 +196,13 @@ pub fn gguf_model_open(path string, drv &CudaDriver, kt &KernelTable) !GgufModel
 	for i in order {
 		t := g.tensors[i]
 		d := slab + off
-		gguf_stream_to_device(drv, path, &t, d, stg, u64(4) * 1024 * 1024)!
+		if gguf_needs_unfold(t.name) {
+			gguf_stream_transform(drv, path, &t, d, stg, true)!
+		} else if gguf_is_ssm_a(t.name) {
+			gguf_stream_transform(drv, path, &t, d, stg, false)!
+		} else {
+			gguf_stream_to_device(drv, path, &t, d, stg, u64(4) * 1024 * 1024)!
+		}
 		by_name[t.name] = tensors.len
 		tensors << GpuTensor{
 			name:   t.name
@@ -234,6 +241,64 @@ pub fn gguf_model_open(path string, drv &CudaDriver, kt &KernelTable) !GgufModel
 		type_counts: counts
 		gpu_bytes:   weight_bytes
 	}
+}
+
+// Every GGUF norm except `ssm_norm` is stored already folded as `w = 1 + w_hf`
+// and applied with no runtime `+1` (see docs/GGUF_PHASE4.md). The reusable
+// `.q4e` norm kernels apply `1 + w`, so we unfold once at load: store `w_folded
+// - 1` on the device and the existing kernels reconstruct `w_folded`. `ssm_a`
+// is stored as `-exp(A_log)`; we store `log(-ssm_a) = A_log` so the existing
+// `gdn_norm_gates` reproducer works verbatim.
+fn gguf_needs_unfold(name string) bool {
+	if !name.ends_with('.weight') || name.starts_with('blk.40.') {
+		return false
+	}
+	return name.ends_with('hc_attn_norm.weight') || name.ends_with('hc_ffn_norm.weight') ||
+		name == 'output_hc_norm.weight' || name.ends_with('attn_q_norm.weight') ||
+		name.ends_with('attn_k_norm.weight') || name.ends_with('indexer.q_norm.weight') ||
+		name.ends_with('indexer.k_norm.weight') || name.ends_with('ple_norm_key.weight') ||
+		name.ends_with('ple_norm_query.weight') || name.ends_with('ple_norm_conv.weight')
+}
+
+fn gguf_is_ssm_a(name string) bool {
+	return name.ends_with('.ssm_a')
+}
+
+// Read one small F32 tensor into pinned staging, transform it in place, upload.
+fn gguf_stream_transform(drv &CudaDriver, path string, t &GgufTensor, dst u64, stg voidptr,
+	unfold bool) ! {
+	if t.nbytes > u64(64) * 1024 {
+		return error('gguf: transform tensor ${t.name} too large (${t.nbytes} B)')
+	}
+	fd := C.qw4_open_rdonly(path.str)
+	if fd < 0 {
+		return error('gguf: open(${path}) failed for transform')
+	}
+	defer {
+		C.close(fd)
+	}
+	got := C.qw4_pread(fd, stg, t.nbytes, i64(t.abs_offset))
+	if u64(got) != t.nbytes {
+		return error('gguf: pread ${t.name}: ${got}/${t.nbytes}')
+	}
+	n := int(t.nbytes / 4)
+	arr := unsafe { &f32(stg) }
+	if unfold {
+		for i in 0 .. n {
+			unsafe {
+				arr[i] = arr[i] - 1.0
+			}
+		}
+	} else {
+		// ssm_a: store A_log = log(-ssm_a). The real file is strictly < 0.
+		for i in 0 .. n {
+			v := unsafe { arr[i] }
+			unsafe {
+				arr[i] = if v < 0 { f32(math.log(-f64(v))) } else { f32(0) }
+			}
+		}
+	}
+	drv.memcpy_htod(dst, stg, t.nbytes)!
 }
 
 // Dispatch one GGUF GEMV: y[n_out] = W[n_out, n_in] . act. Quantized inputs use
@@ -294,6 +359,145 @@ pub fn (m &GgufModel) embed_row(row int, dst &f32) {
 
 pub fn (m &GgufModel) embed_row_dim() int {
 	return m.embed_dim
+}
+
+// BF16 row broadcast to `streams` copies of the same [2048] vector: the reference
+// does `hidden_states.repeat(1, 1, hc_count)` so every HC stream starts equal.
+pub fn (m &GgufModel) embed_row_broadcast(row int, dst &f32, streams int) {
+	n := m.embed_dim
+	base := unsafe { &u16(ptr_off(m.embed.ptr, i64(row) * i64(n) * 2)) }
+	for j in 0 .. n {
+		h := unsafe { base[j] }
+		v := C.qw4_bits_to_f32(u32(h) << 16)
+		for s in 0 .. streams {
+			unsafe {
+				dst[s * n + j] = v
+			}
+		}
+	}
+}
+
+// ----------------------------------------------------- HC / head forward pieces
+//
+// This mirrors the `.q4e` HC wiring (`src/model.v` `hc_pre`/`hc_post`/`hc_final`)
+// but drives the GGUF tensors through `gguf_gemv`. The only difference is the
+// elementwise post-ops: `hc_*_down_inject` is one fused [8192, 260] projection
+// (256 down rows + 4 inject rows), so `silu(down/4)` and `2*sigmoid(inject/4)`
+// run as separate one-shot kernels instead of being folded into the GEMV.
+
+pub struct GgufScratch {
+pub mut:
+	h      u64  // hc_streams * d_model f32  (residual streams)
+	xn     u64  // hc_streams * d_model f32  (normed streams)
+	q8     u64  // hc_streams * d_model i8
+	d8     u64  // (n/32) f32
+	s8     u64  // (n/32) f32
+	down   u64  // (hc_lowrank + hc_streams) f32  fused down|inject
+	up     u64  // hc_streams * d_model f32
+	inj    u64  // hc_streams f32
+	mixed  u64  // d_model f32
+	fout   u64  // d_model f32
+	logits u64  // vocab f32
+	argmax u64  // 1 i32
+	h_emb  voidptr // pinned hc_streams * d_model f32
+}
+
+fn gguf_scratch_alloc(drv &CudaDriver, vocab_n int) !GgufScratch {
+	hcsz := u64(hc_streams * d_model)
+	nb := u64(cdiv(int(hcsz), 32))
+	return GgufScratch{
+		h:      drv.mem_alloc(hcsz * 4)!
+		xn:     drv.mem_alloc(hcsz * 4)!
+		q8:     drv.mem_alloc(hcsz)!
+		d8:     drv.mem_alloc(nb * 4)!
+		s8:     drv.mem_alloc(nb * 4)!
+		down:   drv.mem_alloc(u64(hc_lowrank + hc_streams) * 4)!
+		up:     drv.mem_alloc(hcsz * 4)!
+		inj:    drv.mem_alloc(u64(hc_streams) * 4)!
+		mixed:  drv.mem_alloc(u64(d_model) * 4)!
+		fout:   drv.mem_alloc(u64(d_model) * 4)!
+		logits: drv.mem_alloc(u64(vocab_n) * 4)!
+		argmax: drv.mem_alloc(4)!
+		h_emb:  drv.host_alloc(hcsz * 4, 0)!
+	}
+}
+
+fn gguf_scratch_free(drv &CudaDriver, sc &GgufScratch) {
+	drv.host_free(sc.h_emb)
+	for p in [sc.h, sc.xn, sc.q8, sc.d8, sc.s8, sc.down, sc.up, sc.inj, sc.mixed, sc.fout,
+		sc.logits, sc.argmax] {
+		drv.mem_free(p)
+	}
+}
+
+pub fn (m &GgufModel) gt(name string) !GpuTensor {
+	if name !in m.by_name {
+		return error('gguf: missing tensor ${name}')
+	}
+	return m.tensors[m.by_name[name]]
+}
+
+fn gguf_quant(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, x u64, n int,
+	stream voidptr) ! {
+	kt.qwen4_quant_q8_1(drv, u32(cdiv(n / 32, 256)), 1, 1, 256, 1, 1, 0, stream, x, sc.q8,
+		sc.d8, sc.s8, i32(n))!
+}
+
+// hc_pre: xn = grouped RMSNorm(h); mixed = mean_s sigmoid(up(silu(down/4)))*xn;
+// inj = 2*sigmoid(inject_logits/4). Writes sc.xn, sc.mixed, sc.inj.
+fn gguf_hc_pre(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, norm &GpuTensor,
+	down_inject &GpuTensor, up &GpuTensor, h_ptr u64, stream voidptr) ! {
+	hcsz := hc_streams * d_model
+	kt.qwen4_rmsnorm_grouped_f32(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, h_ptr,
+		norm.d_ptr, sc.xn, hc_streams, d_model, f32(1e-6))!
+	gguf_quant(drv, kt, sc, sc.xn, hcsz, stream)!
+	// fused [256 down | 4 inject] projection
+	gguf_gemv(drv, kt, down_inject, 0, sc.q8, sc.d8, sc.s8, sc.down, stream)!
+	inv := f32(1.0) / f32(hc_streams)
+	// inject logits live in rows [hc_lowrank .. hc_lowrank+hc_streams)
+	kt.qwen4_sigmoid_scale(drv, 1, 1, 1, 256, 1, 1, 0, stream, sc.down +
+		u64(hc_lowrank) * 4, sc.inj, i32(hc_streams), inv, f32(2.0))!
+	// silu(down/hc_count) in place, then quantise the 256-wide mid vector
+	kt.qwen4_silu_scale(drv, 1, 1, 1, 256, 1, 1, 0, stream, sc.down, sc.down, i32(hc_lowrank),
+		inv)!
+	gguf_quant(drv, kt, sc, sc.down, hc_lowrank, stream)!
+	gguf_gemv(drv, kt, up, 0, sc.q8, sc.d8, sc.s8, sc.up, stream)!
+	kt.qwen4_sigmoid_scale(drv, u32(cdiv(hcsz, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.up,
+		i32(hcsz), f32(1.0), f32(1.0))!
+	kt.qwen4_hc_reduce(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.xn,
+		sc.mixed, d_model, hc_streams)!
+}
+
+// h += inj * y, per stream.
+fn gguf_hc_post(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, h_ptr u64, y_ptr u64,
+	stream voidptr) ! {
+	kt.qwen4_hc_post(drv, u32(cdiv(d_model * hc_streams, 256)), 1, 1, 256, 1, 1, 0, stream,
+		h_ptr, sc.inj, y_ptr, d_model)!
+}
+
+// Final mixer (use_combine=False): out = mean_s sigmoid(up(silu(down/4))) * xn.
+// Writes sc.fout.
+fn gguf_hc_final(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, norm &GpuTensor,
+	down &GpuTensor, up &GpuTensor, h_ptr u64, stream voidptr) ! {
+	hcsz := hc_streams * d_model
+	kt.qwen4_rmsnorm_grouped_f32(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, h_ptr,
+		norm.d_ptr, sc.xn, hc_streams, d_model, f32(1e-6))!
+	// BF16 projections consume the raw fp32 normed activation.
+	gguf_gemv(drv, kt, down, sc.xn, 0, 0, 0, sc.down, stream)!
+	kt.qwen4_silu_scale(drv, 1, 1, 1, 256, 1, 1, 0, stream, sc.down, sc.down, i32(hc_lowrank),
+		f32(1.0) / f32(hc_streams))!
+	gguf_gemv(drv, kt, up, sc.down, 0, 0, 0, sc.up, stream)!
+	kt.qwen4_sigmoid_scale(drv, u32(cdiv(hcsz, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.up,
+		i32(hcsz), f32(1.0), f32(1.0))!
+	kt.qwen4_hc_reduce(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.xn,
+		sc.fout, d_model, hc_streams)!
+}
+
+// logits = output.weight @ quant(fout). Writes sc.logits.
+fn gguf_head(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, out_w &GpuTensor,
+	stream voidptr) ! {
+	gguf_quant(drv, kt, sc, sc.fout, d_model, stream)!
+	gguf_gemv(drv, kt, out_w, 0, sc.q8, sc.d8, sc.s8, sc.logits, stream)!
 }
 
 pub fn (m &GgufModel) free_host() {
@@ -396,4 +600,82 @@ fn dump_tensors(drv &CudaDriver, kt &KernelTable, m &GgufModel, dir string) ! {
 			u64(t.n_out) * 4)
 	}
 	println('  dumped ${m.tensors.len} tensors -> ${dir}')
+}
+
+// ------------------------------------------------------------------ HC + head
+//
+// Diagnostic for Phase 4a-2: run the full HC machinery (two mixer blocks +
+// final mixer) and the Q6_K head on a real embed row, with no attention / MoE
+// in between. The synthetic NumPy gate in tools/tests/test_gguf.py replays the
+// exact same chain independently.
+
+pub fn cmd_gguf_hc(rest []string) {
+	if rest.len < 3 {
+		println('usage: --gguf-hc <file.gguf> <token> <out_dir>')
+		exit(2)
+	}
+	tok := rest[1].int()
+	run_gguf_hc(rest[0], tok, rest[2]) or {
+		eprintln('GGUF HC FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_hc(path string, token int, out_dir string) ! {
+	println('GGUF HC')
+	g := gguf_open(path)!
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+
+	mut m := gguf_model_open(path, &drv, &kt)!
+	ei := g.find('token_embd.weight')
+	if ei < 0 {
+		return error('gguf-hc: no token_embd.weight')
+	}
+	m.embed_dim = int(g.tensors[ei].dims[0])
+	tok_rows := int(g.tensors[ei].dims[1])
+	if token < 0 || token >= tok_rows {
+		return error('gguf-hc: token ${token} out of range [0, ${tok_rows})')
+	}
+	out_w := m.gt('output.weight')!
+
+	sc := gguf_scratch_alloc(&drv, out_w.n_out)!
+	stream := drv.stream_create()!
+
+	m.embed_row_broadcast(token, unsafe { &f32(sc.h_emb) }, hc_streams)
+	hcsz := u64(hc_streams * d_model)
+	drv.memcpy_htod_async(sc.h, sc.h_emb, hcsz * 4, stream)!
+
+	an := m.gt('blk.0.hc_attn_norm.weight')!
+	adi := m.gt('blk.0.hc_attn_down_inject.weight')!
+	au := m.gt('blk.0.hc_attn_up.weight')!
+	fnorm := m.gt('blk.0.hc_ffn_norm.weight')!
+	fdi := m.gt('blk.0.hc_ffn_down_inject.weight')!
+	fu := m.gt('blk.0.hc_ffn_up.weight')!
+	on := m.gt('output_hc_norm.weight')!
+	od := m.gt('output_hc_down.weight')!
+	ou := m.gt('output_hc_up.weight')!
+
+	gguf_hc_pre(&drv, &kt, &sc, &an, &adi, &au, sc.h, stream)!
+	gguf_hc_post(&drv, &kt, &sc, sc.h, sc.mixed, stream)!
+	gguf_hc_pre(&drv, &kt, &sc, &fnorm, &fdi, &fu, sc.h, stream)!
+	gguf_hc_post(&drv, &kt, &sc, sc.h, sc.mixed, stream)!
+	gguf_hc_final(&drv, &kt, &sc, &on, &od, &ou, sc.h, stream)!
+	gguf_head(&drv, &kt, &sc, &out_w, stream)!
+	drv.stream_sync(stream)!
+
+	os.mkdir_all(out_dir) or { return error('mkdir ${out_dir}: ${err}') }
+	hc_h := drv.host_alloc(u64(d_model) * 4, 0)!
+	log_h := drv.host_alloc(u64(out_w.n_out) * 4, 0)!
+	drv.memcpy_dtoh(hc_h, sc.fout, u64(d_model) * 4)!
+	drv.memcpy_dtoh(log_h, sc.logits, u64(out_w.n_out) * 4)!
+	_ = C.qw4_write_file('${out_dir}/hc_out.f32'.str, hc_h, u64(d_model) * 4)
+	_ = C.qw4_write_file('${out_dir}/logits.f32'.str, log_h, u64(out_w.n_out) * 4)
+	drv.host_free(hc_h)
+	drv.host_free(log_h)
+	gguf_scratch_free(&drv, &sc)
+	m.free_host()
+	println('GGUF HC PASS token=${token} vocab=${out_w.n_out}')
 }
