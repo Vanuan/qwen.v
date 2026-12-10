@@ -1,0 +1,191 @@
+"""Routed-expert path (option b): parity, Q3_K gate, cold-DDR4 benchmark.
+
+The cross-language test is the important one: it builds an expert with
+`q4format` and compares this kernel against a Python reconstruction, so a
+byte-layout error cannot hide behind the C code's own reference.
+"""
+
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+
+import q3kformat as q3
+import q4format as q4
+import repack
+
+CC = shutil.which("gcc")
+CSRC = repack.REPO / "csrc"
+
+pytestmark = pytest.mark.skipif(
+    CC is None or not (CSRC / "avx2_moe.c").exists(), reason="gcc or sources missing"
+)
+
+D_MODEL = 2048
+D_FF = 512
+K = 8
+GU = D_FF * (D_MODEL // 32) * 18
+DOWN = D_MODEL * (D_FF // 32) * 18
+
+
+@pytest.fixture(scope="module")
+def exe(tmp_path_factory):
+    out = tmp_path_factory.mktemp("moe") / "test_avx2_moe"
+    r = subprocess.run(
+        [CC, "-O3", "-mavx2", "-mfma", "-mf16c", "-pthread", "-std=c11",
+         "-Wall", "-Wextra", f"-I{CSRC}",
+         "-o", str(out), str(CSRC / "avx2_moe.c"), str(CSRC / "test_avx2_moe.c"), "-lm"],
+        capture_output=True, text=True, timeout=600,
+    )
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    return out
+
+
+def test_selftest_and_q3k_gate(exe):
+    r = subprocess.run([str(exe), "--selftest"], capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    assert "SELFTEST PASS" in r.stdout, r.stdout
+    # default pool size is the physical-core count, not the SMT count
+    assert "threads=6" in r.stdout, r.stdout
+    # the Q3_K path is live (its math is gated below against Python)
+    assert "Q3_K path: rc=0" in r.stdout, r.stdout
+
+
+def _q8_1(x):
+    """Mirror avx2_moe_quantize_q8_1 exactly (amax/127, half-even rounding)."""
+    nb = x.size // 32
+    xb = x.reshape(nb, 32).astype(np.float32)
+    amax = np.abs(xb).max(axis=1).astype(np.float32)
+    d = np.zeros(nb, np.float32)
+    inv = np.zeros(nb, np.float32)
+    nz = amax > 0
+    d[nz] = (amax[nz] / np.float32(127.0)).astype(np.float32)
+    inv[nz] = (np.float32(127.0) / amax[nz]).astype(np.float32)
+    q = np.rint(xb * inv[:, None]).astype(np.int32)
+    q = np.clip(q, -127, 127)
+    s = np.zeros(nb, np.float32)
+    s[nz] = (d[nz] * q[nz].sum(axis=1).astype(np.float32)).astype(np.float32)
+    q = np.where(nz[:, None], q, 0).astype(np.int8)
+    return q.reshape(-1), d, s
+
+
+def _q8_k(x):
+    """Mirror avx2_moe_quantize_q8_k exactly (amax/127, half-even rounding)."""
+    x = np.ascontiguousarray(x, dtype=np.float32).reshape(-1)
+    nbk = x.size // 256
+    xb = x.reshape(nbk, 256)
+    amax = np.abs(xb).max(axis=1).astype(np.float32)
+    d = np.zeros(nbk, np.float32)
+    inv = np.zeros(nbk, np.float32)
+    nz = amax > 0
+    d[nz] = (amax[nz] / np.float32(127.0)).astype(np.float32)
+    inv[nz] = (np.float32(127.0) / amax[nz]).astype(np.float32)
+    q = np.zeros_like(xb, dtype=np.int32)
+    q[nz] = np.rint(xb[nz] * inv[nz, None]).astype(np.int32)
+    q = np.clip(q, -128, 127)
+    bsums = q.reshape(nbk, 16, 16).sum(axis=2).astype(np.int16)
+    return q.astype(np.int8).reshape(-1), d, bsums
+
+
+def _q8_k_deq(x):
+    q, d, _ = _q8_k(x)
+    return d.repeat(256) * q.astype(np.float32)
+
+
+def _q8_1_deq(x):
+    q, d, _ = _q8_1(np.asarray(x, np.float32))
+    return d.repeat(32) * q.astype(np.float32)
+
+
+def _deq(blob, rows, cols):
+    return q4.dequantize(np.frombuffer(blob, np.uint8)).reshape(rows, cols).astype(np.float32)
+
+
+def test_cross_language_against_q4format(exe, tmp_path):
+    rng = np.random.default_rng(11)
+    wg = (rng.standard_normal((D_FF, D_MODEL)) * 0.02).astype(np.float32)
+    wu = (rng.standard_normal((D_FF, D_MODEL)) * 0.02).astype(np.float32)
+    wd = (rng.standard_normal((D_MODEL, D_FF)) * 0.02).astype(np.float32)
+    blob = (q4.quantize(wg.ravel()).tobytes()
+            + q4.quantize(wu.ravel()).tobytes()
+            + q4.quantize(wd.ravel()).tobytes())
+    assert len(blob) == 2 * GU + DOWN == repack.derive(repack.model("full"))["expert_bytes"]
+
+    x = rng.standard_normal(D_MODEL).astype(np.float32)
+    (tmp_path / "w.bin").write_bytes(blob)
+    x.tofile(tmp_path / "x.bin")
+
+    r = subprocess.run([str(exe), "--dot", str(tmp_path / "w.bin"), str(tmp_path / "x.bin"),
+                        str(tmp_path / "y.bin")],
+                       capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    y = np.fromfile(tmp_path / "y.bin", dtype=np.float32)
+
+    q, d, _ = _q8_1(x)
+    xd = (d.repeat(32) * q.astype(np.float32))
+
+    g = _deq(blob[:GU], D_FF, D_MODEL) @ xd
+    u = _deq(blob[GU:2 * GU], D_FF, D_MODEL) @ xd
+    mid = (g / (np.float32(1.0) + np.exp(-g))) * u
+
+    mq, md, _ = _q8_1(mid.astype(np.float32))
+    mid_dq = md.repeat(32) * mq.astype(np.float32)
+    ref = _deq(blob[2 * GU:], D_MODEL, D_FF) @ mid_dq
+
+    cos = float(y @ ref / (np.linalg.norm(y) * np.linalg.norm(ref)))
+    rel = float(np.max(np.abs(y - ref)) / np.max(np.abs(ref)))
+    assert cos > 0.999999, (cos, rel)
+    assert rel < 1e-3, (cos, rel)
+
+
+def test_cross_language_q3k_against_python(exe, tmp_path):
+    """Q3_K: one expert blob -> AVX2 layer vs a Python decoding of the same bytes."""
+    rng = np.random.default_rng(29)
+    wg = (rng.standard_normal((D_FF, D_MODEL)) * 0.02).astype(np.float32)
+    wu = (rng.standard_normal((D_FF, D_MODEL)) * 0.02).astype(np.float32)
+    wd = (rng.standard_normal((D_MODEL, D_FF)) * 0.02).astype(np.float32)
+    bg = q3.quantize(wg.ravel())
+    bu = q3.quantize(wu.ravel())
+    bd = q3.quantize(wd.ravel())
+    blob = bg.tobytes() + bu.tobytes() + bd.tobytes()
+    assert len(bg) == D_FF * (D_MODEL // 256) * 110
+    assert len(blob) == 1_351_680  # repack's Q3_K expert_bytes
+
+    x = rng.standard_normal(D_MODEL).astype(np.float32)
+    (tmp_path / "w3.bin").write_bytes(blob)
+    x.tofile(tmp_path / "x.bin")
+
+    r = subprocess.run([str(exe), "--dot3k", str(tmp_path / "w3.bin"), str(tmp_path / "x.bin"),
+                        str(tmp_path / "y.bin")],
+                       capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    y = np.fromfile(tmp_path / "y.bin", dtype=np.float32)
+
+    # The kernel sees Q8_1 from the router, dequantises it, then re-quantises to
+    # Q8_K.  Mirror every rounding step.
+    xd = _q8_k_deq(_q8_1_deq(x))
+    g = q3.dequantize(bg).reshape(D_FF, D_MODEL) @ xd
+    u = q3.dequantize(bu).reshape(D_FF, D_MODEL) @ xd
+    mid = (g / (np.float32(1.0) + np.exp(-g))) * u
+    ref = q3.dequantize(bd).reshape(D_MODEL, D_FF) @ _q8_k_deq(mid.astype(np.float32))
+
+    cos = float(y @ ref / (np.linalg.norm(y) * np.linalg.norm(ref)))
+    rel = float(np.max(np.abs(y - ref)) / np.max(np.abs(ref)))
+    assert cos > 0.99999, (cos, rel)
+    assert rel < 2e-3, (cos, rel)
+
+
+def test_chunk_matches_per_token_layer(exe):
+    """Batched (CSR, expert-id order) == per-token (rank order) to float noise."""
+    r = subprocess.run([str(exe), "--chunk"], capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    assert "CHUNK PASS" in r.stdout, r.stdout
+
+
+def test_bench_runs_and_reports_default_threads(exe):
+    r = subprocess.run([str(exe), "--bench", "1"], capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    assert "threads=6" in r.stdout, r.stdout
+    gbs = float(r.stdout.split("gbs=")[1].split()[0])
+    assert gbs > 5.0, r.stdout
