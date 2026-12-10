@@ -177,6 +177,18 @@ void avx2_moe_pack_from_f32(const float *x,
 void avx2_moe_dequant_q4_0(const block_q4_0 *b, float *out, int n);
 void avx2_moe_dequant_q3_k(const block_q3_K *b, float *out, int n);
 
+/* GGUF IQ routed-expert kernels (Phase 3). `type` is the ggml_type id:
+ * 21 IQ3_S, 22 IQ2_S, 18 IQ3_XXS, 17 IQ2_XS, 16 IQ2_XXS, 29 IQ1_M.
+ * Splits a 256-weight block against a Q8_K activation vector (nb blocks). */
+float avx2_moe_dot_iq_pub(int type, const void *w, const block_q8_K *x, int nb);
+int avx2_moe_iq_block_bytes(int type);
+
+/* Split-projection GGUF MoE: three separate tensors, each its own ggml_type. */
+int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
+                        const void *gate, int gate_t,
+                        const void *up, int up_t,
+                        const void *down, int down_t, float *y);
+
 /* Q8_K quantiser used by the Q3_K path (n a multiple of 256). */
 void avx2_moe_quantize_q8_k(const float *x, int n, block_q8_K *out);
 

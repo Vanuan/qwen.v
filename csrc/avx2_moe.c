@@ -193,6 +193,55 @@ static inline float fp16_to_f32(uint16_t h) {
 
 static inline float silu_f32(float x) { return x / (1.0f + expf(-x)); }
 
+#include "avx2_iq.h"
+
+/* Public GBUF GGUF dispatch entry points (used by the model loader + tests). */
+float avx2_moe_dot_iq_pub(int type, const void *w, const block_q8_K *x, int nb) {
+    return avx2_moe_dot_iq(type, w, x, nb);
+}
+
+int avx2_moe_iq_block_bytes(int type) { return iq_block_bytes(type); }
+
+/* Split-projection GGUF MoE layer: GGUF stores ffn_{gate,up}_exps [256,512,2048]
+ * and ffn_down_exps [256,2048,512] as three separate 3D tensors, each with its
+ * own ggml_type. Serial reference implementation over the pool's scratch (no
+ * heap); the per-tensor stride is derived from the type's block size. */
+int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
+                        const void *gate, int gate_t,
+                        const void *up, int up_t,
+                        const void *down, int down_t, float *y) {
+    avx2_moe_pool_t *p = pool;
+    const int bb_g = iq_block_bytes(gate_t), bb_u = iq_block_bytes(up_t), bb_d = iq_block_bytes(down_t);
+    if (bb_g <= 0 || bb_u <= 0 || bb_d <= 0) return QWEN4_MOE_E_ARG;
+    const size_t nb_in = QWEN4_D_MODEL / 256u, nb_ff = QWEN4_D_FF / 256u;
+    const size_t g_stride = (size_t)QWEN4_D_FF * nb_in * (size_t)bb_g;
+    const size_t u_stride = (size_t)QWEN4_D_FF * nb_in * (size_t)bb_u;
+    const size_t d_stride = (size_t)QWEN4_D_MODEL * nb_ff * (size_t)bb_d;
+
+    for (int i = 0; i < QWEN4_D_MODEL; i++) p->xf[i] = pkt->d8[i >> 5] * (float)pkt->x_q8[i];
+    avx2_moe_quantize_q8_k(p->xf, QWEN4_D_MODEL, p->xk);
+    memset(y, 0, (size_t)QWEN4_D_MODEL * sizeof(float));
+
+    for (int e = 0; e < QWEN4_TOP_K; e++) {
+        const int id = pkt->expert_id[e];
+        const float wt = pkt->weight[e];
+        const uint8_t *gb = (const uint8_t *)gate + (size_t)id * g_stride;
+        const uint8_t *ub = (const uint8_t *)up + (size_t)id * u_stride;
+        const uint8_t *db = (const uint8_t *)down + (size_t)id * d_stride;
+        for (int r = 0; r < QWEN4_D_FF; r++) {
+            const float g = avx2_moe_dot_iq(gate_t, gb + (size_t)r * nb_in * bb_g, p->xk, (int)nb_in);
+            const float u = avx2_moe_dot_iq(up_t, ub + (size_t)r * nb_in * bb_u, p->xk, (int)nb_in);
+            p->mid[e][r] = silu_f32(g) * u;
+        }
+        avx2_moe_quantize_q8_k(p->mid[e], QWEN4_D_FF, p->midk[e]);
+        for (int j = 0; j < QWEN4_D_MODEL; j++) {
+            const float o = avx2_moe_dot_iq(down_t, db + (size_t)j * nb_ff * bb_d, p->midk[e], (int)nb_ff);
+            y[j] += wt * o;
+        }
+    }
+    return QWEN4_MOE_OK;
+}
+
 static inline int32_t hsum_epi32_256(__m256i v) {
     __m128i lo = _mm256_castsi256_si128(v);
     __m128i hi = _mm256_extracti128_si256(v, 1);
