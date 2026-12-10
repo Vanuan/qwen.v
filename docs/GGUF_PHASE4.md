@@ -170,6 +170,27 @@ From `Qwen4MoeTextGatedDeltaNet.forward`:
   logits; `router_top8` does softmax-over-256 → top-8 → renormalize
   (`norm_topk_prob`), matching `Qwen4MoeTextSparseMoeBlock` exactly.
 
+## 4b. PLE / Engram (Layer 1) — audited
+
+- `blk.1.ple_key.weight [2048,8192]` and `ple_value.weight [2048,2048]` are
+  **BF16**; `ple_norm_{key,query,conv}.weight [8192]` are F32 and folded (covered
+  by the boot unfold); `ple_conv1d.weight [4,8192]` is **BF16** depthwise conv,
+  k=4, dilation 3, no bias. There is **no separate PLE output/gate tensor** — the
+  gate is derived from `key·query`.
+- Forward: 16 gathered n-gram rows (8 bigram + 8 trigram, 128 dims each ⟶ a
+  2048-vector) feed `ple_key`/`ple_value`; `key` is grouped-RMSNormed, the query
+  is grouped-RMSNormed from the current `H[4,2048]`; `gate = signed_sqrt(|key·query|
+  / sqrt(2048))`; `gated = sigmoid(gate)·value`; then grouped-RMSNorm(`ple_norm_conv`)
+  → dilated depthwise conv (cache 9/channel) + SiLU; the result is added to all
+  four HC streams. `qwen4_ple_gate` / `qwen4_ple_conv` match this exactly.
+- Hashing: the engine uses the GGUF `qwen4exp.ple.{layer_multipliers,head_offsets,
+  head_vocab_sizes}` metadata (constants are the fallback, and match the real
+  file) and restarts a segment when `t1` is the EOS/pad token.
+- Engram storage: `engram_io.gather_q8_1` handles both the Q4_0 `.bin` (72 B/row)
+  and the Q8_0 `ngram-Q8_0.gguf` (136 B/row, data_start 192). The GGUF path
+  dequantises the Q8_1 packet to f32 for the BF16 projections; no Engram file
+  is a clean no-op.
+
 ## 5. Remaining tensor map facts (from the table)
 
 - All norm weights, `ssm_a`, `ssm_dt.bias`, `ssm_conv1d`, `ffn_gate_inp`,
@@ -245,3 +266,15 @@ downloaded.
   replay (`cos = 1.000000` every step, indexer cache and scores `cos = 1.0`),
   asserts a concatenated `[Q|Gate]` reference fails (proving deinterleave), and
   checks bit-identical replay.
+
+**4a-5 (PLE) is implemented:**
+- `src/gguf_model.v`: `GgufPle`, `reset` (token ring + conv state), `submit`
+  (pre-Layer 0 n-gram row submission), `inject` (Layer 1), and `--gguf-ple`.
+  Dual-format `engram_io` (Q4_0 `.bin` or Q8_0 `.gguf`), hashing from GGUF PLE
+  metadata with an EOS segment reset, `ple_conv1d` BF16→f32 at setup, and the
+  existing `ple_gate`/`ple_conv` kernels. No Engram file is a clean no-op.
+- Gate: `test_gguf_ple_forward` runs 7 tokens (with EOS resets) over **both** a
+  synthetic Q4_0 `.bin` and a synthetic Q8_0 `.gguf`, matching an independent
+  NumPy replay (`cos ≈ 0.99999` for Q4_0, `1.000000` for Q8_0) and verifying the
+  no-Engram path leaves `H` unchanged. Caught the same async staging-reuse race
+  (reused `h_x` while its HtoD was in flight), fixed with a stream drain.

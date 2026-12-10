@@ -991,3 +991,216 @@ def test_gguf_qsa_forward(vbin, tmp_path):
         a = np.fromfile(out1 / f"out_{i}.f32", dtype=np.float32)
         b = np.fromfile(out2 / f"out_{i}.f32", dtype=np.float32)
         assert np.array_equal(a, b), f"step {i} differs between identical runs"
+
+
+# ---------------------------------------------------- Phase 4a-5: PLE / Engram
+
+
+def _q8_1_rt(vals):
+    """Re-quantise to Q8_1 then dequantise, matching engram_io.gather_q8_1."""
+    v = np.asarray(vals, dtype=np.float64)
+    out = np.zeros_like(v)
+    for b in range(v.size // 32):
+        blk = v[b * 32:(b + 1) * 32]
+        amax = np.float32(np.max(np.abs(blk)))
+        if amax == 0:
+            continue
+        d = np.float32(amax / np.float32(127.0))
+        idr = np.float32(127.0) / amax
+        q = np.clip(np.rint(np.float32(blk) * idr), -128, 127).astype(np.float32)
+        out[b * 32:(b + 1) * 32] = np.float32(d) * q
+    return out
+
+
+def _ple_rows(hist, pos, mult, offs, sizes, pad):
+    t0 = hist[pos & 7]
+    t1 = pad
+    t2 = pad
+    if pos >= 1:
+        t1 = hist[(pos - 1) & 7]
+    if pos >= 2:
+        t2 = hist[(pos - 2) & 7]
+    if t1 == pad:
+        t2 = pad
+    M = (1 << 64) - 1
+    rows = []
+    for h in range(16):
+        n = 2 if h < 8 else 3
+        mixed = (t0 * mult[0]) & M
+        if n > 1:
+            mixed ^= (t1 * mult[1]) & M
+        if n > 2:
+            mixed ^= (t2 * mult[2]) & M
+        sm = mixed if mixed < (1 << 63) else mixed - (1 << 64)
+        rows.append(offs[h] + sm % sizes[h])
+    return rows
+
+
+def _mk_q4_rows(rng, nrows, d=0.02):
+    raw = bytearray()
+    deq = []
+    for _ in range(nrows):
+        nib = rng.integers(0, 16, size=128)
+        row = bytearray()
+        for b in range(4):
+            dd = np.float16(d).tobytes()
+            row += dd
+            for j in range(16):
+                row.append(int(nib[b * 32 + j]) | (int(nib[b * 32 + 16 + j]) << 4))
+        raw += row
+        deq.append(np.float64(d) * (nib.astype(np.float64) - 8.0))
+    return bytes(raw), deq
+
+
+def _mk_q8_rows(rng, nrows, d=0.002):
+    raw = bytearray()
+    deq = []
+    for _ in range(nrows):
+        q = rng.integers(-127, 128, size=128).astype(np.int8)
+        row = bytearray()
+        for b in range(4):
+            row += np.float16(d).tobytes()
+            row += q[b * 32:(b + 1) * 32].tobytes()
+        raw += row
+        deq.append(np.float64(d) * q.astype(np.float64))
+    return bytes(raw), deq
+
+
+def _grouped_rms_n(x, w, groups, group, eps=1e-6):
+    x = np.asarray(x, dtype=np.float64).reshape(groups, group)
+    ss = (x * x).sum(1, keepdims=True)
+    return (x * (1.0 / np.sqrt(ss / group + eps)) * w.reshape(groups, group)).reshape(-1)
+
+
+def _ple_ref(W, emb, toks, pad, mult, offs, sizes, engram_deq):
+    HCS, D = 4, 2048
+    hcsz = HCS * D
+    d = engram_deq.shape[1]
+    hist = [0] * 8
+    state = np.zeros((hcsz, 9))
+    outs = []
+    for pos, tok in enumerate(toks):
+        hist[pos & 7] = tok
+        H = np.tile(emb[tok].astype(np.float64), HCS)
+        rows = _ple_rows(hist, pos, mult, offs, sizes, pad)
+        gathered = np.concatenate([engram_deq[r] for r in rows]).astype(np.float64)
+        xple = _q8_1_rt(gathered)
+        key = W["ple_key"] @ xple
+        val = W["ple_value"] @ xple
+        kn = _grouped_rms_n(key, W["ple_norm_key"], HCS, D)
+        qn = _grouped_rms_n(H, W["ple_norm_query"], HCS, D)
+        gated = np.zeros(hcsz)
+        for s in range(HCS):
+            g = float(np.dot(kn[s * D:(s + 1) * D], qn[s * D:(s + 1) * D]) / np.sqrt(D))
+            sg = 0.5 if g == 0 else 1.0 / (1.0 + np.exp(-np.copysign(np.sqrt(max(abs(g), 1e-6)), g)))
+            gated[s * D:(s + 1) * D] = sg * val
+        normed = _grouped_rms_n(gated, W["ple_norm_conv"], HCS, D)
+        conv = np.zeros(hcsz)
+        cw = W["conv"]
+        for c in range(hcsz):
+            a = cw[c, 0] * state[c, 0] + cw[c, 1] * state[c, 3] + cw[c, 2] * state[c, 6] + cw[c, 3] * normed[c]
+            conv[c] = a / (1.0 + np.exp(-a))
+        state = np.concatenate([state[:, 1:], normed[:, None]], axis=1)
+        H = H + gated + conv
+        outs.append(H)
+    return outs
+
+
+def _ple_model(rng, path, mult, offs, sizes, eos):
+    D = 2048
+    NTOK = 16
+    trips, W = [], {}
+
+    def add(name, dims, gid, raw, dval):
+        trips.append((name, dims, gid, raw))
+        W[name] = dval
+
+    r, d = _bf16_raw(rng, D, NTOK)
+    add("token_embd.weight", [D, NTOK], 30, r, d)
+    r, d = _bf16_raw(rng, D, 4 * D)  # ple_key [2048,8192]
+    add("blk.1.ple_key.weight", [D, 4 * D], 30, r, d)
+    r, d = _bf16_raw(rng, D, D)  # ple_value [2048,2048]
+    add("blk.1.ple_value.weight", [D, D], 30, r, d)
+    for nm in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"):
+        wf = (1.0 + 0.1 * rng.standard_normal(4 * D)).astype(np.float32)
+        add(f"blk.1.{nm}.weight", [4 * D], 0, wf.tobytes(), wf.astype(np.float64))
+    r, d = _bf16_raw(rng, 4, 4 * D)  # conv1d [4,8192] -> deq [8192,4]
+    add("blk.1.ple_conv1d.weight", [4, 4 * D], 30, r, d)
+
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+        ("tokenizer.ggml.eos_token_id", _kv_u32("tokenizer.ggml.eos_token_id", eos)),
+        ("qwen4exp.ple.layer_multipliers", _kv_i64_array("qwen4exp.ple.layer_multipliers", mult)),
+        ("qwen4exp.ple.head_offsets", _kv_i64_array("qwen4exp.ple.head_offsets", offs)),
+        ("qwen4exp.ple.head_vocab_sizes", _kv_i64_array("qwen4exp.ple.head_vocab_sizes", sizes)),
+    ]
+    write_gguf_with_data(path, trips, kvs)
+    return W
+
+
+def test_gguf_ple_forward(vbin, tmp_path):
+    """6-token PLE injection over both Engram formats, with an EOS reset."""
+    rng = np.random.default_rng(41)
+    D = 2048
+    mult = [1000003, 1000033, 1000037]
+    offs = [h * 16 for h in range(16)]
+    sizes = [16] * 16
+    eos = 5
+    NROWS = 256
+    toks = [0, 1, 5, 2, 3, 5, 6]
+
+    model = tmp_path / "ple.gguf"
+    W = _ple_model(rng, model, mult, offs, sizes, eos)
+    emb = W["token_embd.weight"]
+    Wd = {
+        "ple_key": W["blk.1.ple_key.weight"],
+        "ple_value": W["blk.1.ple_value.weight"],
+        "ple_norm_key": W["blk.1.ple_norm_key.weight"],
+        "ple_norm_query": W["blk.1.ple_norm_query.weight"],
+        "ple_norm_conv": W["blk.1.ple_norm_conv.weight"],
+        "conv": W["blk.1.ple_conv1d.weight"],
+    }
+
+    def run_case(tag, engram, deq):
+        out = tmp_path / f"out_{tag}"
+        r = _run(vbin, "--gguf-ple", str(model), str(engram), ",".join(map(str, toks)),
+                 str(out))
+        txt = r.stdout + r.stderr
+        if r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                  or "cuMemGetInfo" in txt or "O_DIRECT" in txt):
+            pytest.skip(txt.strip().splitlines()[-1] if txt.strip() else "skip")
+        assert r.returncode == 0, txt
+        assert "GGUF PLE PASS" in txt, txt
+        ref = _ple_ref(Wd, emb, toks, eos, mult, offs, sizes, deq)
+        cs = []
+        for i in range(len(toks)):
+            got = np.fromfile(out / f"H_{i}.f32", dtype=np.float32)
+            assert got.size == 4 * D
+            cs.append(_cos(got, ref[i]))
+        print(f"  PLE {tag} step cos:", [f"{c:.6f}" for c in cs])
+        assert min(cs) >= 0.9999, (tag, cs)
+
+    # Q4_0 `.bin`
+    raw4, deq4 = _mk_q4_rows(rng, NROWS)
+    p4 = tmp_path / "engram_q4.bin"
+    p4.write_bytes(raw4 + b"\x00" * 10240)
+    assert p4.stat().st_size >= NROWS * 72 + 8192
+    run_case("Q4_0", p4, np.asarray(deq4))
+
+    # Q8_0 `.gguf`
+    raw8, deq8 = _mk_q8_rows(rng, NROWS)
+    p8 = tmp_path / "engram_q8.gguf"
+    write_gguf_with_data(p8, [("per_layer_token_embd.weight", [128, NROWS], 8,
+                               raw8 + b"\x00" * 10240)],
+                         [("general.architecture", _kv_str("general.architecture", "qwen4exp"))])
+    run_case("Q8_0", p8, np.asarray(deq8))
+
+    # No Engram -> clean no-op: H stays the broadcast embedding.
+    out = tmp_path / "out_none"
+    r = _run(vbin, "--gguf-ple", str(model), "-", ",".join(map(str, toks)), str(out))
+    assert r.returncode == 0, (r.stdout + r.stderr)
+    for i, tok in enumerate(toks):
+        got = np.fromfile(out / f"H_{i}.f32", dtype=np.float32)
+        want = np.tile(emb[tok].astype(np.float64), 4)
+        assert _cos(got, want) >= 0.999999, (i, _cos(got, want))

@@ -962,6 +962,177 @@ fn run_gguf_hc(path string, token int, out_dir string) ! {
 	println('GGUF HC PASS token=${token} vocab=${out_w.n_out}')
 }
 
+// ------------------------------------------------------------ PLE (Engram)
+//
+// Layer-1 per-layer embedding. The GGUF tensors are `blk.1.ple_key [2048,8192]`
+// and `ple_value [2048,2048]` (BF16), folded `ple_norm_{key,query,conv}` [8192],
+// and `ple_conv1d [4,8192]` (BF16 depthwise k=4, dilation 3, no bias). The 16
+// gathered n-gram rows (8 bigram + 8 trigram) concatenate to a 2048-dim vector;
+// the engine reuses `engram_io.gather_q8_1` for both the Q4_0 `.bin` and Q8_0
+// `.gguf` stores, then dequantises the packet to f32 for the BF16 projections.
+// Hashing uses the GGUF PLE metadata (constants are the fallback) and restarts
+// a segment at the EOS/pad token.
+
+pub struct GgufPle {
+pub mut:
+	has_engram bool
+	io         EngramIo
+	tok_hist   [8]u32
+	slots      [16]int
+	rows       [16]i64
+	mult       [3]u64
+	offs       [16]i64
+	sizes      [16]i64
+	pad        u32
+	h_pkt      voidptr // engram_q8_1_bytes (2560)
+	h_x        voidptr // d_model f32
+	h_h        voidptr // len * hc_streams * d_model f32
+	h_out      voidptr // len * hc_streams * d_model f32
+	hdev       u64
+	ple_x      u64
+	key        u64
+	valv       u64
+	kn         u64
+	qn         u64
+	gated      u64
+	normed     u64
+	conv       u64
+	conv_w     u64
+	conv_state u64
+}
+
+fn (g &GgufPle) rows_for(pos int) [16]i64 {
+	t0 := u64(unsafe { g.tok_hist[pos & 7] })
+	mut t1 := u64(g.pad)
+	mut t2 := u64(g.pad)
+	if pos >= 1 {
+		t1 = u64(unsafe { g.tok_hist[(pos - 1) & 7] })
+	}
+	if pos >= 2 {
+		t2 = u64(unsafe { g.tok_hist[(pos - 2) & 7] })
+	}
+	if t1 == u64(g.pad) {
+		t2 = u64(g.pad)
+	}
+	mut rows := [16]i64{}
+	for h in 0 .. ngram_heads {
+		ng := if h < 8 { 2 } else { 3 }
+		rows[h] = i64(C.qw4_ple_row(t0, t1, t2, ng, g.mult[0], g.mult[1], g.mult[2],
+			u64(g.sizes[h]), u64(g.offs[h])))
+	}
+	return rows
+}
+
+fn gguf_ple_alloc(drv &CudaDriver, len int) !GgufPle {
+	hcsz := u64(hc_streams * d_model)
+	nconv := hc_streams * d_model
+	return GgufPle{
+		h_pkt:      drv.host_alloc(u64(engram_q8_1_bytes), 0)!
+		h_x:        drv.host_alloc(u64(d_model) * 4, 0)!
+		h_h:        drv.host_alloc(u64(len) * hcsz * 4, 0)!
+		h_out:      drv.host_alloc(u64(len) * hcsz * 4, 0)!
+		hdev:       drv.mem_alloc(hcsz * 4)!
+		ple_x:      drv.mem_alloc(u64(d_model) * 4)!
+		key:        drv.mem_alloc(hcsz * 4)!
+		valv:       drv.mem_alloc(u64(d_model) * 4)!
+		kn:         drv.mem_alloc(hcsz * 4)!
+		qn:         drv.mem_alloc(hcsz * 4)!
+		gated:      drv.mem_alloc(hcsz * 4)!
+		normed:     drv.mem_alloc(hcsz * 4)!
+		conv:       drv.mem_alloc(hcsz * 4)!
+		conv_w:     drv.mem_alloc(u64(nconv * 4) * 4)!
+		conv_state: drv.mem_alloc(u64(nconv * 9) * 4)!
+	}
+}
+
+fn gguf_ple_free(drv &CudaDriver, g &GgufPle) {
+	for p in [g.h_pkt, g.h_x, g.h_h, g.h_out] {
+		drv.host_free(p)
+	}
+	for p in [g.hdev, g.ple_x, g.key, g.valv, g.kn, g.qn, g.gated, g.normed, g.conv, g.conv_w,
+		g.conv_state] {
+		drv.mem_free(p)
+	}
+}
+
+// BF16 `ple_conv1d` -> fp32 for `qwen4_ple_conv` (one-time 64 KiB round trip).
+fn gguf_ple_conv_w(drv &CudaDriver, t &GpuTensor, g &GgufPle) ! {
+	n := hc_streams * d_model * 4
+	mut bf := []u16{len: n}
+	drv.memcpy_dtoh(unsafe { voidptr(&bf[0]) }, t.d_ptr, u64(n) * 2)!
+	mut fw := []f32{len: n}
+	for i in 0 .. n {
+		fw[i] = C.qw4_bits_to_f32(u32(bf[i]) << 16)
+	}
+	drv.memcpy_htod(g.conv_w, unsafe { voidptr(&fw[0]) }, u64(n) * 4)!
+}
+
+fn (mut g GgufPle) reset(drv &CudaDriver, kt &KernelTable, stream voidptr) ! {
+	for i in 0 .. 8 {
+		g.tok_hist[i] = 0
+	}
+	n := hc_streams * d_model * 9
+	kt.qwen4_zero_f32(drv, u32(cdiv(n, 256)), 1, 1, 256, 1, 1, 0, stream, g.conv_state,
+		i32(n))!
+}
+
+// Pre-Layer-0: advance the token ring and submit the 16 row reads.
+fn (mut g GgufPle) submit(tok u32, pos int) ! {
+	g.tok_hist[pos & 7] = tok
+	if !g.has_engram {
+		return
+	}
+	g.rows = g.rows_for(pos)
+	g.io.begin_rows(unsafe { &g.rows[0] }, ngram_heads, unsafe { &g.slots[0] })!
+}
+
+// At Layer 1: reap rows -> gather Q8_1 -> dequant -> key/value -> gate -> conv
+// -> add into all HC streams `h_ptr` (in place).
+fn (mut g GgufPle) inject(drv &CudaDriver, kt &KernelTable, key_t &GpuTensor, val_t &GpuTensor,
+	nk &GpuTensor, nq &GpuTensor, nc &GpuTensor, h_ptr u64, stream voidptr) ! {
+	if !g.has_engram {
+		return
+	}
+	g.io.wait_rows(unsafe { &g.slots[0] }, ngram_heads)!
+	g.io.gather_q8_1(unsafe { &g.slots[0] }, g.h_pkt)
+
+	// `h_x` is a single pinned staging row; the previous token's async HtoD may
+	// still be reading it, so drain before overwriting it on the host.
+	drv.stream_sync(stream)!
+
+	q8 := unsafe { &i8(g.h_pkt) }
+	d8 := unsafe { &f32(u64(g.h_pkt) + u64(d_model)) }
+	fx := unsafe { &f32(g.h_x) }
+	for b in 0 .. d_model / 32 {
+		db := unsafe { d8[b] }
+		for j in 0 .. 32 {
+			unsafe {
+				fx[b * 32 + j] = db * f32(q8[b * 32 + j])
+			}
+		}
+	}
+	drv.memcpy_htod_async(g.ple_x, g.h_x, u64(d_model) * 4, stream)!
+
+	gguf_gemv(drv, kt, key_t, g.ple_x, 0, 0, 0, g.key, stream)!
+	gguf_gemv(drv, kt, val_t, g.ple_x, 0, 0, 0, g.valv, stream)!
+
+	hcsz := hc_streams * d_model
+	kt.qwen4_rmsnorm_grouped_f32(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, g.key,
+		nk.d_ptr, g.kn, hc_streams, d_model, f32(1e-6))!
+	kt.qwen4_rmsnorm_grouped_f32(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, h_ptr,
+		nq.d_ptr, g.qn, hc_streams, d_model, f32(1e-6))!
+	kt.qwen4_ple_gate(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, g.kn, g.qn, g.valv,
+		g.gated, d_model)!
+	kt.qwen4_rmsnorm_grouped_f32(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, g.gated,
+		nc.d_ptr, g.normed, hc_streams, d_model, f32(1e-6))!
+	kt.qwen4_ple_conv(drv, u32(cdiv(hcsz, 256)), 1, 1, 256, 1, 1, 0, stream, g.normed,
+		g.conv_w, g.conv_state, g.conv, hcsz)!
+	kt.qwen4_add_residual(drv, u32(cdiv(hcsz, 256)), 1, 1, 256, 1, 1, 0, stream, g.gated,
+		g.conv, g.gated, hcsz)!
+	kt.qwen4_add_residual(drv, u32(cdiv(hcsz, 256)), 1, 1, 256, 1, 1, 0, stream, h_ptr,
+		g.gated, h_ptr, hcsz)!
+}
+
 // ------------------------------------------------------------------ GDN CLI
 
 pub fn cmd_gguf_gdn(rest []string) {
@@ -1133,4 +1304,110 @@ fn run_gguf_qsa_cli(path string, toks []int, out_dir string) ! {
 	gguf_qsa_free(&drv, &qsa)
 	m.free_host()
 	println('GGUF QSA PASS steps=${toks.len} groups=${ng}')
+}
+
+// ------------------------------------------------------------------ PLE CLI
+
+pub fn cmd_gguf_ple(rest []string) {
+	if rest.len < 4 {
+		println('usage: --gguf-ple <file.gguf> <engram|-> <t0,t1,...> <out_dir>')
+		exit(2)
+	}
+	mut toks := []int{}
+	for s in rest[2].split(',') {
+		toks << s.int()
+	}
+	run_gguf_ple_cli(rest[0], rest[1], toks, rest[3]) or {
+		eprintln('GGUF PLE FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_ple_cli(path string, engram_path string, toks []int, out_dir string) ! {
+	if toks.len == 0 {
+		return error('gguf-ple: empty token list')
+	}
+	println('GGUF PLE')
+	gf := gguf_open(path)!
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut m := gguf_model_open(path, &drv, &kt)!
+	ei := gf.find('token_embd.weight')
+	if ei < 0 {
+		return error('gguf-ple: no token_embd.weight')
+	}
+	m.embed_dim = int(gf.tensors[ei].dims[0])
+	tok_rows := int(gf.tensors[ei].dims[1])
+	for t in toks {
+		if t < 0 || t >= tok_rows {
+			return error('gguf-ple: token ${t} out of range [0, ${tok_rows})')
+		}
+	}
+
+	key_t := m.gt('blk.1.ple_key.weight')!
+	val_t := m.gt('blk.1.ple_value.weight')!
+	nk := m.gt('blk.1.ple_norm_key.weight')!
+	nq := m.gt('blk.1.ple_norm_query.weight')!
+	nc := m.gt('blk.1.ple_norm_conv.weight')!
+	cw := m.gt('blk.1.ple_conv1d.weight')!
+
+	mut ple := gguf_ple_alloc(&drv, toks.len)!
+	stream := drv.stream_create()!
+	gguf_ple_conv_w(&drv, &cw, &ple)!
+
+	ple.mult[0] = u64(ple_layer_multipliers[0])
+	ple.mult[1] = u64(ple_layer_multipliers[1])
+	ple.mult[2] = u64(ple_layer_multipliers[2])
+	if gf.ple_layer_multipliers.len >= 3 {
+		ple.mult[0] = u64(gf.ple_layer_multipliers[0])
+		ple.mult[1] = u64(gf.ple_layer_multipliers[1])
+		ple.mult[2] = u64(gf.ple_layer_multipliers[2])
+	}
+	for h in 0 .. ngram_heads {
+		ple.offs[h] = ngram_head_offsets[h]
+		ple.sizes[h] = ngram_head_vocab_sizes[h]
+		if gf.ple_head_offsets.len >= ngram_heads {
+			ple.offs[h] = gf.ple_head_offsets[h]
+		}
+		if gf.ple_head_vocab_sizes.len >= ngram_heads {
+			ple.sizes[h] = gf.ple_head_vocab_sizes[h]
+		}
+	}
+	ple.pad = if gf.eos_token_id > 0 { u32(gf.eos_token_id) } else { engram_pad_token }
+
+	if engram_path != '-' && engram_path != '' && engram_path != 'none' {
+		ple.io = engram_io_open(engram_path, voidptr(0))!
+		ple.has_engram = true
+	}
+	ple.reset(&drv, &kt, stream)!
+	drv.stream_sync(stream)!
+
+	hcsz := u64(hc_streams * d_model)
+	for step, tok in toks {
+		m.embed_row_broadcast(tok, unsafe { &f32(u64(ple.h_h) + u64(step) * hcsz * 4) },
+			hc_streams)
+	}
+	for step, tok in toks {
+		drv.memcpy_htod_async(ple.hdev, unsafe { voidptr(u64(ple.h_h) + u64(step) * hcsz * 4) },
+			hcsz * 4, stream)!
+		ple.submit(u32(tok), step)!
+		ple.inject(&drv, &kt, &key_t, &val_t, &nk, &nq, &nc, ple.hdev, stream)!
+		drv.memcpy_dtoh_async(unsafe { voidptr(u64(ple.h_out) + u64(step) * hcsz * 4) }, ple.hdev,
+			hcsz * 4, stream)!
+	}
+	drv.stream_sync(stream)!
+
+	os.mkdir_all(out_dir) or { return error('mkdir ${out_dir}: ${err}') }
+	for step in 0 .. toks.len {
+		_ = C.qw4_write_file('${out_dir}/H_${step}.f32'.str,
+			unsafe { voidptr(u64(ple.h_out) + u64(step) * hcsz * 4) }, hcsz * 4)
+	}
+	if ple.has_engram {
+		ple.io.close()
+	}
+	gguf_ple_free(&drv, &ple)
+	m.free_host()
+	println('GGUF PLE PASS steps=${toks.len} engram=${ple.has_engram}')
 }
