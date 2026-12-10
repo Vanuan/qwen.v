@@ -502,7 +502,7 @@ static int dot_iq(int type, const char *wp, const char *xp, const char *op, int 
 
 /* --ggufmoe <gate> <gt> <up> <ut> <down> <dt> <X> <OUT>: mixed-type layer. */
 static int gguf_moe(const char *gp, int gt, const char *up_, int ut,
-                    const char *dp, int dt, const char *xp, const char *op) {
+                    const char *dp, int dt, const char *xp, const char *op, int nthreads) {
     const size_t nbi = QWEN4_D_MODEL / 256u, nbf = QWEN4_D_FF / 256u;
     const size_t gsz = (size_t)QWEN4_TOP_K * QWEN4_D_FF * nbi * avx2_moe_iq_block_bytes(gt);
     const size_t usz = (size_t)QWEN4_TOP_K * QWEN4_D_FF * nbi * avx2_moe_iq_block_bytes(ut);
@@ -513,7 +513,7 @@ static int gguf_moe(const char *gp, int gt, const char *up_, int ut,
     int ok = f && fread(x, sizeof(float), QWEN4_D_MODEL, f) == QWEN4_D_MODEL;
     if (f) fclose(f);
     if (!g || !u || !d || !ok) { free(g); free(u); free(d); return 1; }
-    avx2_moe_pool_t *pool = avx2_moe_pool_create(1);
+    avx2_moe_pool_t *pool = avx2_moe_pool_create(nthreads);
     static MoeDispatchPacket pkt;
     uint16_t ids[QWEN4_TOP_K];
     float wts[QWEN4_TOP_K];
@@ -531,18 +531,12 @@ static int gguf_moe(const char *gp, int gt, const char *up_, int ut,
 }
 
 
-/* --bench-iq [tokens]: serial GGUF IQ3_S layer throughput (40 layers/token). */
+/* --bench-iq: per-type 6-thread GGUF throughput + exact 120-tensor mix. */
 static int bench_iq(int nthreads, int tokens) {
     const int nex = QWEN4_TOP_K, nbi = QWEN4_D_MODEL / 256u, nbf = QWEN4_D_FF / 256u;
-    const int gt = 21, ut = 21, dt = 21;
-    const size_t bb = avx2_moe_iq_block_bytes(gt);
-    const size_t gsz = (size_t)nex * QWEN4_D_FF * nbi * bb;
-    const size_t dsz = (size_t)nex * QWEN4_D_MODEL * nbf * bb;
-    uint8_t *g = malloc(gsz), *u = malloc(gsz), *d = malloc(dsz);
-    if (!g || !u || !d) return 1;
-    memset(g, 0x11, gsz); memset(u, 0x11, gsz); memset(d, 0x11, dsz);
-    for (size_t o = 0; o + 1 < gsz; o += bb) { g[o] = 0; g[o+1] = 0x38; u[o] = 0; u[o+1] = 0x38; }
-    for (size_t o = 0; o + 1 < dsz; o += bb) { d[o] = 0; d[o+1] = 0x38; }
+    struct { int t; double mbtok; } mix[] = {
+        {21, 237.85}, {22, 59.04}, {18, 32.20}, {16, 23.82}, {17, 21.81}, {29, 3.69}};
+    const int NM = (int)(sizeof(mix) / sizeof(mix[0]));
     float x[QWEN4_D_MODEL];
     for (int i = 0; i < QWEN4_D_MODEL; i++) x[i] = (float)((i * 1103515245u + 12345u) % 2001) / 1000.0f - 1.0f;
     avx2_moe_pool_t *pool = avx2_moe_pool_create(nthreads);
@@ -552,17 +546,32 @@ static int bench_iq(int nthreads, int tokens) {
     for (int e = 0; e < QWEN4_TOP_K; e++) { ids[e] = (uint16_t)e; wts[e] = 0.05f * (float)(e + 1); }
     avx2_moe_pack_from_f32(x, ids, wts, &pkt);
     float y[QWEN4_D_MODEL];
-    const int LAYERS = 40;
-    for (int t = 0; t < 3 * LAYERS; t++) avx2_moe_layer_gguf(pool, &pkt, g, gt, u, ut, d, dt, y);
-    double t0 = now_sec();
-    for (int t = 0; t < tokens * LAYERS; t++) avx2_moe_layer_gguf(pool, &pkt, g, gt, u, ut, d, dt, y);
-    double dt_s = now_sec() - t0;
-    double per_tok = dt_s * 1e3 / (double)tokens;
-    double bytes = (double)tokens * LAYERS * (double)nex * (double)(2 * QWEN4_D_FF * nbi + QWEN4_D_MODEL * nbf) * (double)bb;
-    printf("bench-iq IQ3_S: serial threads=%d  %.1f ms/token  %.2f GB/s  (%.0f MiB/token)\n",
-           avx2_moe_pool_threads(pool), per_tok, bytes / (dt_s * 1e9), bytes / ((double)tokens) / 1048576.0);
+    double gbs[NM], total_ms = 0.0, total_mb = 0.0;
+    printf("bench-iq: 6-thread GGUF IQ routed-expert throughput\n");
+    for (int m = 0; m < NM; m++) {
+        const int t = mix[m].t, bb = avx2_moe_iq_block_bytes(t);
+        const size_t gsz = (size_t)nex * QWEN4_D_FF * nbi * bb;
+        const size_t dsz = (size_t)nex * QWEN4_D_MODEL * nbf * bb;
+        uint8_t *g = malloc(gsz), *u = malloc(gsz), *d = malloc(dsz);
+        if (!g || !u || !d) return 1;
+        memset(g, 0x11, gsz); memset(u, 0x11, gsz); memset(d, 0x11, dsz);
+        for (size_t o = 0; o + 1 < gsz; o += bb) { g[o]=0; g[o+1]=0x38; u[o]=0; u[o+1]=0x38; }
+        for (size_t o = 0; o + 1 < dsz; o += bb) { d[o]=0; d[o+1]=0x38; }
+        for (int w = 0; w < 5; w++) avx2_moe_layer_gguf(pool, &pkt, g, t, u, t, d, t, y);
+        double tt = now_sec();
+        const int REP = 40;
+        for (int r = 0; r < REP; r++) avx2_moe_layer_gguf(pool, &pkt, g, t, u, t, d, t, y);
+        double el = now_sec() - tt;
+        double bytes = (double)REP * nex * (2.0 * QWEN4_D_FF * nbi + QWEN4_D_MODEL * nbf) * bb;
+        gbs[m] = bytes / (el * 1e9);
+        printf("  IQ%-6d  %6.2f GB/s\n", t, gbs[m]);
+        total_ms += mix[m].mbtok / gbs[m];
+        total_mb += mix[m].mbtok;
+        free(g); free(u); free(d);
+    }
+    printf("  exact 120-tensor mix: %.1f ms/token  %.2f GB/s  (%.1f MB/token)\n",
+           total_ms, total_mb / total_ms, total_mb);
     avx2_moe_pool_destroy(pool);
-    free(g); free(u); free(d);
     return 0;
 }
 
@@ -623,6 +632,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--bench-iq")) return bench_iq(nthreads, tokens);
     if (!strcmp(mode, "--dot3k")) return dot_one_q3k(a1, a2, a3);
     if (!strcmp(mode, "--dotiq")) return dot_iq(atoi(iq_type), iq_w, iq_x, iq_out, iq_nrow, iq_nbin);
-    if (!strcmp(mode, "--ggufmoe")) return gguf_moe(gm_g, gm_gt, gm_u, gm_ut, gm_d, gm_dt, gm_x, gm_out);
+    if (!strcmp(mode, "--ggufmoe")) return gguf_moe(gm_g, gm_gt, gm_u, gm_ut, gm_d, gm_dt, gm_x, gm_out, nthreads);
     return dot_one(a1, a2, a3);
 }

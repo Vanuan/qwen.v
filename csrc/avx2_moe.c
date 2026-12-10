@@ -109,6 +109,10 @@ typedef struct {
     const MoeDispatchPacket *pkt;
     float *y_delta;
     int n_active; /* number of routed experts to evaluate (1..QWEN4_TOP_K) */
+    /* GGUF split-projection (job_kind 3): three tensors with per-type strides. */
+    const void *iq_gate; int iq_gt;
+    const void *iq_up;   int iq_ut;
+    const void *iq_down; int iq_dt;
 } layer_job_t;
 
 typedef struct {
@@ -206,38 +210,44 @@ int avx2_moe_iq_block_bytes(int type) { return iq_block_bytes(type); }
  * and ffn_down_exps [256,2048,512] as three separate 3D tensors, each with its
  * own ggml_type. Serial reference implementation over the pool's scratch (no
  * heap); the per-tensor stride is derived from the type's block size. */
+static void run_slice(avx2_moe_pool_t *p, int tid, uint64_t gen);
+static int wait_ge(atomic_uint_fast64_t *a, uint64_t target, atomic_int *fatal);
+
 int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
                         const void *gate, int gate_t,
                         const void *up, int up_t,
                         const void *down, int down_t, float *y) {
     avx2_moe_pool_t *p = pool;
-    const int bb_g = iq_block_bytes(gate_t), bb_u = iq_block_bytes(up_t), bb_d = iq_block_bytes(down_t);
-    if (bb_g <= 0 || bb_u <= 0 || bb_d <= 0) return QWEN4_MOE_E_ARG;
-    const size_t nb_in = QWEN4_D_MODEL / 256u, nb_ff = QWEN4_D_FF / 256u;
-    const size_t g_stride = (size_t)QWEN4_D_FF * nb_in * (size_t)bb_g;
-    const size_t u_stride = (size_t)QWEN4_D_FF * nb_in * (size_t)bb_u;
-    const size_t d_stride = (size_t)QWEN4_D_MODEL * nb_ff * (size_t)bb_d;
+    if (!p) return QWEN4_MOE_E_ARG;
+    if (iq_block_bytes(gate_t) <= 0 || iq_block_bytes(up_t) <= 0 || iq_block_bytes(down_t) <= 0)
+        return QWEN4_MOE_E_ARG;
+
+    if (atomic_load_explicit(&p->poisoned, memory_order_relaxed)) return QWEN4_MOE_E_TIMEOUT;
 
     for (int i = 0; i < QWEN4_D_MODEL; i++) p->xf[i] = pkt->d8[i >> 5] * (float)pkt->x_q8[i];
     avx2_moe_quantize_q8_k(p->xf, QWEN4_D_MODEL, p->xk);
-    memset(y, 0, (size_t)QWEN4_D_MODEL * sizeof(float));
 
-    for (int e = 0; e < QWEN4_TOP_K; e++) {
-        const int id = pkt->expert_id[e];
-        const float wt = pkt->weight[e];
-        const uint8_t *gb = (const uint8_t *)gate + (size_t)id * g_stride;
-        const uint8_t *ub = (const uint8_t *)up + (size_t)id * u_stride;
-        const uint8_t *db = (const uint8_t *)down + (size_t)id * d_stride;
-        for (int r = 0; r < QWEN4_D_FF; r++) {
-            const float g = avx2_moe_dot_iq(gate_t, gb + (size_t)r * nb_in * bb_g, p->xk, (int)nb_in);
-            const float u = avx2_moe_dot_iq(up_t, ub + (size_t)r * nb_in * bb_u, p->xk, (int)nb_in);
-            p->mid[e][r] = silu_f32(g) * u;
-        }
-        avx2_moe_quantize_q8_k(p->mid[e], QWEN4_D_FF, p->midk[e]);
-        for (int j = 0; j < QWEN4_D_MODEL; j++) {
-            const float o = avx2_moe_dot_iq(down_t, db + (size_t)j * nb_ff * bb_d, p->midk[e], (int)nb_ff);
-            y[j] += wt * o;
-        }
+    p->job_kind = 3;
+    p->job.pkt = pkt;
+    p->job.y_delta = y;
+    p->job.n_active = QWEN4_TOP_K;
+    p->job.iq_gate = gate; p->job.iq_gt = gate_t;
+    p->job.iq_up = up;     p->job.iq_ut = up_t;
+    p->job.iq_down = down; p->job.iq_dt = down_t;
+
+    atomic_store_explicit(&p->fatal, 0, memory_order_relaxed);
+    const uint64_t gen = atomic_load_explicit(&p->gen, memory_order_relaxed) + 1;
+    atomic_store_explicit(&p->gen, gen, memory_order_release);
+
+    run_slice(p, 0, gen);
+
+    if (atomic_load_explicit(&p->fatal, memory_order_relaxed)) {
+        atomic_store_explicit(&p->poisoned, 1, memory_order_relaxed);
+        return QWEN4_MOE_E_TIMEOUT;
+    }
+    if (wait_ge(&p->p2_total, gen * (uint64_t)(p->n_threads - 1), &p->fatal) != 0) {
+        atomic_store_explicit(&p->poisoned, 1, memory_order_relaxed);
+        return QWEN4_MOE_E_TIMEOUT;
     }
     return QWEN4_MOE_OK;
 }
@@ -730,6 +740,61 @@ static void run_slice_q3_k(avx2_moe_pool_t *p, int tid, uint64_t gen) {
     }
 }
 
+/* GGUF split-projection layer, 6-thread pool (job_kind 3). Same phase1/2 shape
+ * as run_slice_q3_k; the only differences are the three per-type tensor bases
+ * and the avx2_moe_dot_iq dispatcher. */
+static void run_slice_iq(avx2_moe_pool_t *p, int tid, uint64_t gen) {
+    const layer_job_t *job = &p->job;
+    const int nth = p->n_threads;
+    const int topk = job->n_active;
+    const int nbi = QWEN4_D_MODEL / 256, nbf = QWEN4_D_FF / 256;
+    const int bbg = iq_block_bytes(job->iq_gt), bbu = iq_block_bytes(job->iq_ut), bbd = iq_block_bytes(job->iq_dt);
+    const size_t gstride = (size_t)QWEN4_D_FF * nbi * bbg;
+    const size_t ustride = (size_t)QWEN4_D_FF * nbi * bbu;
+    const size_t dstride = (size_t)QWEN4_D_MODEL * nbf * bbd;
+    int t0, t1;
+
+    tile_range((topk * QWEN4_D_FF) / 4, nth, tid, &t0, &t1);
+    for (int t = t0; t < t1; t++) {
+        const int row = t * 4;
+        const int e = row / QWEN4_D_FF;
+        const int r = row % QWEN4_D_FF;
+        const uint8_t *gb = (const uint8_t *)job->iq_gate + (size_t)job->pkt->expert_id[e] * gstride;
+        const uint8_t *ub = (const uint8_t *)job->iq_up + (size_t)job->pkt->expert_id[e] * ustride;
+        float *dst = &p->mid[e][r];
+        for (int j = 0; j < 4; j++) {
+            const float g = avx2_moe_dot_iq(job->iq_gt, gb + (size_t)(r + j) * nbi * bbg, p->xk, nbi);
+            const float u = avx2_moe_dot_iq(job->iq_ut, ub + (size_t)(r + j) * nbi * bbu, p->xk, nbi);
+            dst[j] = silu_f32(g) * u;
+        }
+    }
+
+    atomic_fetch_add_explicit(&p->p1_total, 1, memory_order_acq_rel);
+    if (wait_ge(&p->p1_total, gen * (uint64_t)nth, &p->fatal) != 0) return;
+
+    for (int e = tid; e < topk; e += nth) {
+        avx2_moe_quantize_q8_k(p->mid[e], QWEN4_D_FF, p->midk[e]);
+        atomic_store_explicit(&p->ready[e].v, gen, memory_order_release);
+    }
+
+    tile_range(QWEN4_D_MODEL / 4, nth, tid, &t0, &t1);
+    for (int t = t0; t < t1; t++) _mm_storeu_ps(job->y_delta + (size_t)t * 4, _mm_setzero_ps());
+
+    for (int e = 0; e < topk; e++) {
+        if (wait_ge(&p->ready[e].v, gen, &p->fatal) != 0) return;
+        const __m128 wv = _mm_set1_ps(job->pkt->weight[e]);
+        const uint8_t *db = (const uint8_t *)job->iq_down + (size_t)job->pkt->expert_id[e] * dstride;
+        for (int t = t0; t < t1; t++) {
+            const int r = t * 4;
+            float a[4];
+            for (int j = 0; j < 4; j++)
+                a[j] = avx2_moe_dot_iq(job->iq_dt, db + (size_t)(r + j) * nbf * bbd, p->midk[e], nbf);
+            const __m128 y4 = _mm_loadu_ps(job->y_delta + (size_t)r);
+            _mm_storeu_ps(job->y_delta + (size_t)r, _mm_fmadd_ps(wv, _mm_set_ps(a[3], a[2], a[1], a[0]), y4));
+        }
+    }
+}
+
 /* 64 B-aligned slice of the staging copy: `len` bytes at `tid * per`. */
 static void copy_slice(avx2_moe_pool_t *p, int tid) {
     const size_t n = p->copy_n;
@@ -897,6 +962,10 @@ static void run_slice(avx2_moe_pool_t *p, int tid, uint64_t gen) {
     if (p->job_kind == 2) {
         atomic_fetch_add_explicit(&p->p1_total, 1, memory_order_acq_rel);
         run_slice_chunk(p, tid, gen);
+        return;
+    }
+    if (p->job_kind == 3) {
+        run_slice_iq(p, tid, gen);
         return;
     }
     if (p->job.quant == QWEN4_QUANT_Q3_K)

@@ -334,3 +334,26 @@ def test_gguf_moe_mixed(exe, tmp_path, gt, ut, dt):
         yref += 0.05 * (e + 1) * (wd[e] @ mida)
     c = _iq_cos(y, yref)
     assert c >= 0.999999, (gt, ut, dt, c)
+
+
+def test_gguf_moe_threaded_equals_serial(exe, tmp_path):
+    """The 6-thread pool must reproduce the 1-thread GGUF layer bit-for-bit."""
+    rng = np.random.default_rng(4242)
+    gt, ut, dt = 16, 18, 21
+    nex, nbi, nbf = 8, 8, 2
+    gblocks, ublocks, dblocks = nex * 512 * nbi, nex * 512 * nbi, nex * 2048 * nbf
+    gp = tmp_path / "g.bin"; gp.write_bytes(_finite_iq(rng, gt, gblocks))
+    up = tmp_path / "u.bin"; up.write_bytes(_finite_iq(rng, ut, ublocks))
+    dp = tmp_path / "d.bin"; dp.write_bytes(_finite_iq(rng, dt, dblocks))
+    x = (rng.standard_normal(2048)).astype(np.float32)
+    xp = tmp_path / "x.bin"; xp.write_bytes(x.tobytes())
+
+    outs = []
+    for th in (1, 6):
+        op = tmp_path / f"o{th}.bin"
+        r = subprocess.run([str(exe), "--ggufmoe", str(gp), str(gt), str(up), str(ut),
+                            str(dp), str(dt), str(xp), str(op), "--threads", str(th)],
+                           capture_output=True, text=True, timeout=600)
+        assert r.returncode == 0, (r.stdout + r.stderr)
+        outs.append(np.fromfile(op, np.float32))
+    assert np.array_equal(outs[0], outs[1]), "threaded != serial"
