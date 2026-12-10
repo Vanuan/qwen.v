@@ -62,7 +62,12 @@ directly.
 - `ssm_conv1d [conv_dim=8192][k=4]` depthwise, **no bias**, + SiLU, applied to
   `[Q|K|V]` only; `attn_qkv_gate = [Q(2048)|K(2048)|V(4096)|Z(4096)]` (Z trailing,
   not convolved). `beta = sigmoid(b)`.
-- Output `RMSNormGated`: `w * rms(o) * silu(z)` (raw w, no +1).
+- Output `RMSNormGated`: `w * rms(o) * sigmoid(z)` (raw `w`, no +1; the
+  qwen4exp gate is **sigmoid**, not silu — see `qwen4exp.cpp build_norm_gated`).
+- **`ssm_beta_alpha.weight [2048, 64]` is fused, not separate `ssm_alpha`/`ssm_beta`.**
+  It is `[beta(32) | alpha(32)]` along the output dim (verified against
+  `qwen4exp.cpp build_layer_attn_linear`, which views `beta` at row 0 and
+  `alpha` at row `num_v_heads`). `ssm_a` is used directly.
 - **V-head reorder (`_LinearAttentionVReorderBase`):** the converter reorders
   GDN V-heads from HF grouped `(HK, HV/HK)` to ggml tiled `(HV/HK, HK)` across
   `attn_qkv_gate` (V & Z rows), `ssm_alpha`, `ssm_beta`, `ssm_a`, `ssm_dt`,
@@ -203,3 +208,19 @@ Phase 4a **Step 1 (this audit) is complete and committed.**
 The remaining 4a increments (GDN-only → QSA-only → PLE → MoE → full 40-layer)
 still build incrementally with per-stage parity. No artifacts were deleted or
 downloaded.
+
+**4a-3 (GDN) is implemented:**
+- `src/gguf_model.v`: `GgufGdn`, `gguf_gdn_reset`, `gguf_gdn_step`, and the
+  `--gguf-gdn <file.gguf> <t0,t1,...> <out_dir>` diagnostic. Projects
+  `attn_qkv_gate` to `[Q|K|V|Z]`, splits the fused `ssm_beta_alpha` into
+  `beta=[0:32]` / `alpha=[32:64]`, runs the depthwise conv+SiLU on `[Q|K|V]`,
+  L2-norms q/k, gates, steps the recurrent state, and projects `ssm_out`.
+- `csrc/gdn_sm61.cu`: `qwen4_gdn_step` body factored into a `__device__` helper;
+  new `qwen4_gdn_step_tiled` pairs V-head `hv` with K-head `hv & 15` (GGUF
+  `_LinearAttentionVReorderBase` tiled `(2,16)` order). `gpu_parity gdn` asserts
+  the tiled ref matches (`cos=1.0`) while the grouped `hv>>1` ref differs.
+- Gate: `test_gguf_gdn_forward` runs 5 consecutive tokens from a zero state with
+  a non-zero conv ring and recurrent state, matching an independent NumPy replay
+  step-by-step (`min cos = 0.999999`) and asserting the grouped V-order does not
+  match. Caught a host-staging reuse race: overwriting the pinned embed row while
+  its async HtoD was in flight — fixed with one pinned row per token.

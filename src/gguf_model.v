@@ -500,6 +500,102 @@ fn gguf_head(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, out_w &GpuTensor
 	gguf_gemv(drv, kt, out_w, 0, sc.q8, sc.d8, sc.s8, sc.logits, stream)!
 }
 
+// ------------------------------------------------------ GDN (linear attention)
+//
+// Mirrors `.q4e` `run_gdn`, but against the GGUF tensors and with the tiled
+// `(2, 16)` V-head order of `_LinearAttentionVReorderBase`. The fused
+// `ssm_beta_alpha.weight [2048, 64]` is `[beta(32) | alpha(32)]` (verified
+// against llama.cpp `build_layer_attn_linear`, which views beta at row 0 and
+// alpha at row `num_v_heads`). `ssm_a` is boot-unfolded to `A_log`, so
+// `qwen4_gdn_gates`'s `-exp(A_log)` reproduces the stored `-exp(A_log)`.
+
+pub struct GgufGdn {
+pub mut:
+	x_in  u64 // d_model f32
+	qkvz  u64 // (2*key + value + value) f32  [Q|K|V|Z]
+	conv  u64 // (2*key + value) f32
+	ba    u64 // 2*hv f32  [beta | alpha]
+	decay u64 // hv f32
+	beta  u64 // hv f32
+	o     u64 // value_dim f32
+	out   u64 // d_model f32
+	ring  u64 // conv_dim * (k-1) f32
+	state u64 // hv * hd * hd f32
+	q8    u64 // value_dim i8 (>= d_model)
+	d8    u64 // value_dim/32 f32
+	s8    u64 // value_dim/32 f32
+}
+
+fn gguf_gdn_alloc(drv &CudaDriver) !GgufGdn {
+	key := gdn_hk * gdn_head_dim
+	val := gdn_hv * gdn_head_dim
+	conv := 2 * key + val
+	qkvz := conv + val // [Q|K|V|Z]
+	nb := u64(cdiv(val, 32))
+	return GgufGdn{
+		x_in:  drv.mem_alloc(u64(d_model) * 4)!
+		qkvz:  drv.mem_alloc(u64(qkvz) * 4)!
+		conv:  drv.mem_alloc(u64(conv) * 4)!
+		ba:    drv.mem_alloc(u64(2 * gdn_hv) * 4)!
+		decay: drv.mem_alloc(u64(gdn_hv) * 4)!
+		beta:  drv.mem_alloc(u64(gdn_hv) * 4)!
+		o:     drv.mem_alloc(u64(val) * 4)!
+		out:   drv.mem_alloc(u64(d_model) * 4)!
+		ring:  drv.mem_alloc(u64(conv * (gdn_conv_k - 1)) * 4)!
+		state: drv.mem_alloc(u64(gdn_hv * gdn_head_dim * gdn_head_dim) * 4)!
+		q8:    drv.mem_alloc(u64(val))!
+		d8:    drv.mem_alloc(nb * 4)!
+		s8:    drv.mem_alloc(nb * 4)!
+	}
+}
+
+fn gguf_gdn_free(drv &CudaDriver, g &GgufGdn) {
+	for p in [g.x_in, g.qkvz, g.conv, g.ba, g.decay, g.beta, g.o, g.out, g.ring, g.state,
+		g.q8, g.d8, g.s8] {
+		drv.mem_free(p)
+	}
+}
+
+// Zero the recurrent state and the conv ring so a fresh process starts clean.
+fn gguf_gdn_reset(drv &CudaDriver, kt &KernelTable, g &GgufGdn, stream voidptr) ! {
+	kt.qwen4_zero_f32(drv, u32(cdiv(gdn_hv * gdn_head_dim * gdn_head_dim, 256)), 1, 1, 256, 1,
+		1, 0, stream, g.state, i32(gdn_hv * gdn_head_dim * gdn_head_dim))!
+	kt.qwen4_zero_f32(drv, u32(cdiv(8192 * 3, 256)), 1, 1, 256, 1, 1, 0, stream, g.ring,
+		i32(8192 * 3))!
+}
+
+// One GDN token: x_ptr[d_model] f32 -> out_ptr[d_model] f32.
+fn gguf_gdn_step(drv &CudaDriver, kt &KernelTable, g &GgufGdn, qkv_gate &GpuTensor,
+	beta_alpha &GpuTensor, ssm_a &GpuTensor, ssm_dt &GpuTensor, ssm_conv &GpuTensor,
+	ssm_norm &GpuTensor, ssm_out &GpuTensor, x_ptr u64, out_ptr u64, stream voidptr) ! {
+	key := gdn_hk * gdn_head_dim
+	val := gdn_hv * gdn_head_dim
+	qkv := 2 * key + val
+	z_off := u64(qkv) * 4
+
+	kt.qwen4_quant_q8_1(drv, u32(cdiv(d_model / 32, 256)), 1, 1, 256, 1, 1, 0, stream,
+		x_ptr, g.q8, g.d8, g.s8, i32(d_model))!
+	gguf_gemv(drv, kt, qkv_gate, 0, g.q8, g.d8, g.s8, g.qkvz, stream)!
+	gguf_gemv(drv, kt, beta_alpha, x_ptr, 0, 0, 0, g.ba, stream)!
+
+	// depthwise conv + SiLU on [Q|K|V]; the trailing Z is left untouched
+	kt.qwen4_conv_step(drv, 32, 1, 1, 256, 1, 1, 0, stream, g.ring, ssm_conv.d_ptr, g.qkvz,
+		g.conv, qkv, gdn_conv_k)!
+
+	kt.qwen4_gdn_l2norm(drv, u32(gdn_hk), 1, 1, u32(gdn_head_dim), 1, 1, 0, stream, g.conv,
+		g.conv + u64(key) * 4, gdn_hk, gdn_head_dim, f32(1e-6))!
+	// alpha = ba[hv .. 2*hv), beta = ba[0 .. hv)
+	kt.qwen4_gdn_gates(drv, 1, 1, 1, 32, 1, 1, 0, stream, g.ba + u64(gdn_hv) * 4, g.ba,
+		ssm_a.d_ptr, ssm_dt.d_ptr, g.decay, g.beta, gdn_hv)!
+	kt.qwen4_gdn_step_tiled(drv, u32(gdn_hv), 1, 1, 256, 1, 1, 0, stream, g.state, g.conv,
+		g.conv + u64(key) * 4, g.conv + u64(2 * key) * 4, g.decay, g.beta, g.qkvz + z_off,
+		ssm_norm.d_ptr, g.o, f32(1e-6))!
+
+	kt.qwen4_quant_q8_1(drv, u32(cdiv(val / 32, 256)), 1, 1, 256, 1, 1, 0, stream, g.o, g.q8,
+		g.d8, g.s8, i32(val))!
+	gguf_gemv(drv, kt, ssm_out, 0, g.q8, g.d8, g.s8, out_ptr, stream)!
+}
+
 pub fn (m &GgufModel) free_host() {
 	m.embed.munmap()
 	for r in m.routed {
@@ -678,4 +774,86 @@ fn run_gguf_hc(path string, token int, out_dir string) ! {
 	gguf_scratch_free(&drv, &sc)
 	m.free_host()
 	println('GGUF HC PASS token=${token} vocab=${out_w.n_out}')
+}
+
+// ------------------------------------------------------------------ GDN CLI
+
+pub fn cmd_gguf_gdn(rest []string) {
+	if rest.len < 3 {
+		println('usage: --gguf-gdn <file.gguf> <t0,t1,...> <out_dir>')
+		exit(2)
+	}
+	mut toks := []int{}
+	for s in rest[1].split(',') {
+		toks << s.int()
+	}
+	run_gguf_gdn_cli(rest[0], toks, rest[2]) or {
+		eprintln('GGUF GDN FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_gdn_cli(path string, toks []int, out_dir string) ! {
+	if toks.len == 0 {
+		return error('gguf-gdn: empty token list')
+	}
+	println('GGUF GDN')
+	g := gguf_open(path)!
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut m := gguf_model_open(path, &drv, &kt)!
+	ei := g.find('token_embd.weight')
+	if ei < 0 {
+		return error('gguf-gdn: no token_embd.weight')
+	}
+	m.embed_dim = int(g.tensors[ei].dims[0])
+	tok_rows := int(g.tensors[ei].dims[1])
+	for t in toks {
+		if t < 0 || t >= tok_rows {
+			return error('gguf-gdn: token ${t} out of range [0, ${tok_rows})')
+		}
+	}
+
+	qkv_gate := m.gt('blk.0.attn_qkv_gate.weight')!
+	beta_alpha := m.gt('blk.0.ssm_beta_alpha.weight')!
+	ssm_a := m.gt('blk.0.ssm_a')!
+	ssm_dt := m.gt('blk.0.ssm_dt.bias')!
+	ssm_conv := m.gt('blk.0.ssm_conv1d.weight')!
+	ssm_norm := m.gt('blk.0.ssm_norm.weight')!
+	ssm_out := m.gt('blk.0.ssm_out.weight')!
+
+	gdn := gguf_gdn_alloc(&drv)!
+	stream := drv.stream_create()!
+	gguf_gdn_reset(&drv, &kt, &gdn, stream)!
+	drv.stream_sync(stream)!
+
+	hos := drv.host_alloc(u64(toks.len * d_model) * 4, 0)!
+	// One pinned row per token: overwriting a single staging row on the host while
+	// its async HtoD is still in flight would race the upload.
+	h_xs := drv.host_alloc(u64(toks.len * d_model) * 4, 0)!
+	for step, tok in toks {
+		m.embed_row(tok, unsafe { &f32(u64(h_xs) + u64(step * d_model) * 4) })
+	}
+	for step, _ in toks {
+		drv.memcpy_htod_async(gdn.x_in, unsafe { voidptr(u64(h_xs) + u64(step * d_model) * 4) },
+			u64(d_model) * 4, stream)!
+		gguf_gdn_step(&drv, &kt, &gdn, &qkv_gate, &beta_alpha, &ssm_a, &ssm_dt, &ssm_conv,
+			&ssm_norm, &ssm_out, gdn.x_in, gdn.out, stream)!
+		drv.memcpy_dtoh_async(unsafe { voidptr(u64(hos) + u64(step * d_model) * 4) }, gdn.out,
+			u64(d_model) * 4, stream)!
+	}
+	drv.stream_sync(stream)!
+
+	os.mkdir_all(out_dir) or { return error('mkdir ${out_dir}: ${err}') }
+	for step in 0 .. toks.len {
+		_ = C.qw4_write_file('${out_dir}/gdn_${step}.f32'.str,
+			unsafe { voidptr(u64(hos) + u64(step * d_model) * 4) }, u64(d_model) * 4)
+	}
+	drv.host_free(h_xs)
+	drv.host_free(hos)
+	gguf_gdn_free(&drv, &gdn)
+	m.free_host()
+	println('GGUF GDN PASS steps=${toks.len}')
 }

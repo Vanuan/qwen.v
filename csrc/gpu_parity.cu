@@ -377,6 +377,54 @@ static int gdn() {
     }
     printf("  %-28s min cos over 8 steps=%.7f  %s\n","gdn chain (conv+l2+gates+step)",worst,ok?"OK":"FAIL");
     if(!ok) g_fail=1;
+
+    // Tiled (GGUF) V-head order: v-head hv pairs with k-head hv & 15, not hv >> 1.
+    {
+        std::vector<float> q2(HK*HD), k2(HK*HD), v2(HV*HD), z2(HV*HD), dec2(HV), bet2(HV);
+        for (int i=0;i<HK*HD;++i){ q2[i]=rf()*0.4f; k2[i]=rf()*0.4f; }
+        for (int i=0;i<HV*HD;++i){ v2[i]=rf(); z2[i]=rf(); }
+        for (int i=0;i<HV;++i){ dec2[i]=0.6f+0.3f*rf(); bet2[i]=0.5f+0.3f*rf(); }
+        std::vector<double> S0((size_t)HV*HD*HD);
+        for (size_t i=0;i<S0.size();++i) S0[i]=0.15*rf();
+        std::vector<float> S0f(S0.size()); for(size_t i=0;i<S0.size();++i) S0f[i]=(float)S0[i];
+        CK(cudaMemcpy(dq,q2.data(),HK*HD*4,cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dk,k2.data(),HK*HD*4,cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dv,v2.data(),HV*HD*4,cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dz,z2.data(),HV*HD*4,cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(ddecay,dec2.data(),HV*4,cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dbeta,bet2.data(),HV*4,cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dS,S0f.data(),S0.size()*4,cudaMemcpyHostToDevice));
+        qwen4_gdn_step_tiled<<<HV,256>>>(dS,dq,dk,dv,ddecay,dbeta,dz,dnw,dy,eps);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> yout(HV*HD); CK(cudaMemcpy(yout.data(),dy,HV*HD*4,cudaMemcpyDeviceToHost));
+        auto ref=[&](bool tiled)->std::vector<double>{
+            std::vector<double> Sx=S0, ry(HV*HD);
+            for (int hv=0; hv<HV; ++hv) {
+                int hk = tiled ? (hv & (HK-1)) : (hv >> 1);
+                double dec=dec2[hv], bet=bet2[hv];
+                double *Sh=&Sx[(size_t)hv*HD*HD];
+                std::vector<double> so(HD), sk(HD), sv(HD);
+                for(int d=0;d<HD;++d){ sk[d]=k2[hk*HD+d]; sv[d]=v2[hv*HD+d]; }
+                for(int i=0;i<HD;++i){ double a=0; for(int j=0;j<HD;++j){ double s=Sh[i*HD+j]*dec; Sh[i*HD+j]=s; a+=s*sk[j]; } so[i]=a; }
+                for(int i=0;i<HD;++i){ double delta=(sv[i]-so[i])*bet; for(int j=0;j<HD;++j) Sh[i*HD+j]+=sk[j]*delta; }
+                for(int i=0;i<HD;++i){ double a=0; for(int j=0;j<HD;++j) a+=Sh[i*HD+j]*q2[hk*HD+j]; so[i]=a; }
+                double ss=0; for(int i=0;i<HD;++i) ss+=so[i]*so[i];
+                double sc=1.0/sqrt(ss/HD+eps);
+                for(int i=0;i<HD;++i) ry[hv*HD+i]=so[i]*sc*norm_w[i]*(1.0/(1.0+exp(-z2[hv*HD+i])));
+            }
+            return ry;
+        };
+        std::vector<double> ryt=ref(true), ryg=ref(false);
+        double ct=dcos(yout.data(),ryt.data(),HV*HD);
+        double cg=dcos(yout.data(),ryg.data(),HV*HD);
+        double dtg=0,nt=0,ng=0;
+        for(int i=0;i<HV*HD;++i){ dtg+=ryt[i]*ryg[i]; nt+=ryt[i]*ryt[i]; ng+=ryg[i]*ryg[i]; }
+        double ctg=dtg/(sqrt(nt)*sqrt(ng));
+        bool tok = ct>=0.9999 && cg<ct-0.01 && ctg<0.999;
+        printf("  %-28s tiled cos=%.7f grouped cos=%.7f (must differ)  %s\n",
+               "gdn_step_tiled V-order", ct, cg, tok?"OK":"FAIL");
+        if(!tok) g_fail=1;
+    }
     // free omitted for brevity
     return 0;
 }

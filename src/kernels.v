@@ -26,6 +26,7 @@ pub mut:
 	fn_qwen4_ple_gate voidptr
 	fn_qwen4_ple_conv voidptr
 	fn_qwen4_gdn_step voidptr
+	fn_qwen4_gdn_step_tiled voidptr
 	fn_qwen4_gdn_l2norm voidptr
 	fn_qwen4_gdn_gates voidptr
 	fn_qwen4_conv_step voidptr
@@ -79,6 +80,7 @@ pub fn (mut kt KernelTable) resolve(drv &CudaDriver) ! {
 	kt.fn_qwen4_ple_gate = drv.get_func('qwen4_ple_gate')!
 	kt.fn_qwen4_ple_conv = drv.get_func('qwen4_ple_conv')!
 	kt.fn_qwen4_gdn_step = drv.get_func('qwen4_gdn_step')!
+	kt.fn_qwen4_gdn_step_tiled = drv.get_func('qwen4_gdn_step_tiled')!
 	kt.fn_qwen4_gdn_l2norm = drv.get_func('qwen4_gdn_l2norm')!
 	kt.fn_qwen4_gdn_gates = drv.get_func('qwen4_gdn_gates')!
 	kt.fn_qwen4_conv_step = drv.get_func('qwen4_conv_step')!
@@ -481,6 +483,34 @@ pub fn (kt &KernelTable) qwen4_gdn_step(drv &CudaDriver, gx u32, gy u32, gz u32,
 		kernel_params[9] = voidptr(&a9)
 	}
 	drv.launch_kernel(kt.fn_qwen4_gdn_step, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
+// qwen4_gdn_step_tiled(S, q, k, v, decay, beta, z, norm_w, y, eps)
+pub fn (kt &KernelTable) qwen4_gdn_step_tiled(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, v_S u64, q u64, k u64, v u64, decay u64, beta u64, z u64, norm_w u64, y u64, eps f32) ! {
+	mut a0 := v_S
+	mut a1 := q
+	mut a2 := k
+	mut a3 := v
+	mut a4 := decay
+	mut a5 := beta
+	mut a6 := z
+	mut a7 := norm_w
+	mut a8 := y
+	mut a9 := eps
+	mut kernel_params := unsafe { [10]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+		kernel_params[4] = voidptr(&a4)
+		kernel_params[5] = voidptr(&a5)
+		kernel_params[6] = voidptr(&a6)
+		kernel_params[7] = voidptr(&a7)
+		kernel_params[8] = voidptr(&a8)
+		kernel_params[9] = voidptr(&a9)
+	}
+	drv.launch_kernel(kt.fn_qwen4_gdn_step_tiled, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
 }
 
 // qwen4_gdn_l2norm(q, k, n_heads, head_dim, eps)

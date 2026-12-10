@@ -136,6 +136,12 @@ QW4_KERNEL void qwen4_gdn_step(float *S, const float *q, const float *k,
                                const float *beta, const float *z,
                                const float *norm_w, float *y, float eps);
 
+// GGUF tiled V-order: v-head hv pairs with q/k-head hv % 16 (not hv >> 1).
+QW4_KERNEL void qwen4_gdn_step_tiled(float *S, const float *q, const float *k,
+                                     const float *v, const float *decay,
+                                     const float *beta, const float *z,
+                                     const float *norm_w, float *y, float eps);
+
 QW4_KERNEL void qwen4_gdn_l2norm(float *q, float *k, int n_heads,
                                  int head_dim, float eps);
 

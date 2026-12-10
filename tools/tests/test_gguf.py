@@ -401,6 +401,23 @@ def _mk_quant(rng, qtype, n_in, n_out):
     return raw
 
 
+def _mk_q8_0_ctrl(rng, n_in, n_out, d):
+    """Build Q8_0 blocks with a fixed fp16 scale and bounded int8 quants.
+
+    `_mk_quant` fills arbitrary bytes with arbitrary fp16 scales; a single GEMV
+    parity check tolerates that, but a recurrent GDN chain amplifies the result.
+    A controlled scale keeps the synthetic model numerically well behaved while
+    still exercising the Q8_1 activation path.
+    """
+    assert n_in % 32 == 0
+    nb = n_in // 32
+    qv = rng.integers(-120, 121, size=(n_out, n_in)).astype(np.int8)
+    raw = np.empty((n_out, nb, 34), np.uint8)
+    raw[:, :, 0:2] = np.frombuffer(np.float16(d).tobytes(), np.uint8)
+    raw[:, :, 2:34] = qv.reshape(n_out, nb, 32).view(np.uint8)
+    return raw.tobytes(), float(d) * qv.astype(np.float64)
+
+
 def _q8_1_dev(x):
     """Replicate qwen4_quant_q8_1: d=amax/127, id=127/amax, rn, s=d*sum."""
     x = np.asarray(x, dtype=np.float32)
@@ -632,3 +649,142 @@ def test_gguf_hc_head_forward(vbin, tmp_path):
     assert r2.returncode == 0, (r2.stdout + r2.stderr)
     l2 = np.fromfile(out2 / "logits.f32", dtype=np.float32)
     assert np.array_equal(logits, l2), "logits differ between identical runs"
+
+
+# ---------------------------------------------------- Phase 4a-3: GDN
+
+
+def _gdn_ref(W, emb, toks, tiled=True):
+    """Reference for run_gguf_gdn over consecutive tokens from a zero state.
+
+    `W` holds the dequantized GGUF weights; `ssm_a` is the stored `-exp(A_log)`
+    so `decay = exp(ssm_a * softplus(alpha + dt))` needs no re-exp. `tiled`
+    selects the GGUF V-head pairing (hv % 16) vs the .q4e grouped (hv >> 1).
+    """
+    D, HK, HV, HD, K = 2048, 16, 32, 128, 4
+    KEY, VAL = HK * HD, HV * HD
+    CONV = 2 * KEY + VAL
+    eps = 1e-6
+    conv_w = W["conv"]  # [8192,4]
+    ring = np.zeros((CONV, K - 1))
+    S = np.zeros((HV, HD, HD))
+    norm_w = W["norm"]
+    outs = []
+    for tok in toks:
+        x = emb[tok].astype(np.float64)
+        qkvz = W["qkv_gate"] @ _q8_1_dev(x).astype(np.float64)     # [12288]
+        ba = W["ba"] @ x                                           # bf16 weights, f32 act
+        beta_logit, alpha = ba[:HV], ba[HV:2 * HV]
+        pre, z = qkvz[:CONV], qkvz[CONV:]
+        acc = conv_w[:, 3] * pre + ring[:, 0] * conv_w[:, 0] + ring[:, 1] * conv_w[:, 1] + ring[:, 2] * conv_w[:, 2]
+        cstep = _silu(acc)
+        ring = np.stack([ring[:, 1], ring[:, 2], pre], axis=1)
+        q = cstep[:KEY].reshape(HK, HD)
+        k = cstep[KEY:2 * KEY].reshape(HK, HD)
+        v = cstep[2 * KEY:CONV].reshape(HV, HD)
+        q = q / np.sqrt((q * q).sum(1, keepdims=True) + eps) / np.sqrt(HD)
+        k = k / np.sqrt((k * k).sum(1, keepdims=True) + eps)
+        ap = alpha + W["dt"]
+        sp = np.where(ap > 20.0, ap, np.log1p(np.exp(np.minimum(ap, 700.0))))
+        decay = np.exp(W["ssm_a"] * sp)
+        beta = _sigmoid(beta_logit)
+        o = np.zeros((HV, HD))
+        for hv in range(HV):
+            hk = (hv % HK) if tiled else (hv // 2)
+            Sh = decay[hv] * S[hv]
+            vhat = Sh @ k[hk]
+            dv = beta[hv] * (v[hv] - vhat)
+            Sh = Sh + np.outer(dv, k[hk])
+            S[hv] = Sh
+            o[hv] = Sh @ q[hk]
+        ss = (o * o).sum(1, keepdims=True)
+        sc = 1.0 / np.sqrt(ss / HD + eps)
+        y = o * sc * norm_w * _sigmoid(z.reshape(HV, HD))
+        outs.append(W["ssm_out"] @ _q8_1_dev(y.reshape(-1)).astype(np.float64))
+    return outs
+
+
+def test_gguf_gdn_forward(vbin, tmp_path):
+    """5-step GDN with conv ring + recurrent state must match a NumPy reference."""
+    rng = np.random.default_rng(19)
+    D, HK, HV, HD, K = 2048, 16, 32, 128, 4
+    KEY, VAL = HK * HD, HV * HD
+    CONV = 2 * KEY + VAL
+    NTOK = 8
+
+    trips, W = [], {}
+
+    def add(name, dims, gid, raw, dval):
+        trips.append((name, dims, gid, raw))
+        W[name] = dval
+
+    r, d = _bf16_raw(rng, D, NTOK)
+    add("token_embd.weight", [D, NTOK], 30, r, d)
+
+    r, dq = _mk_q8_0_ctrl(rng, D, CONV + VAL, 0.006)  # Q8_0 [2048, 12288]
+    add("blk.0.attn_qkv_gate.weight", [D, CONV + VAL], 8, r, dq)
+
+    r, d = _bf16_raw(rng, D, 2 * HV)  # [64, 2048]
+    add("blk.0.ssm_beta_alpha.weight", [D, 2 * HV], 30, r, d)
+
+    A = rng.uniform(0.1, 5.0, HV).astype(np.float32)
+    add("blk.0.ssm_a", [HV], 0, (-A).tobytes(), (-A).astype(np.float64))
+    dt = (1.0 + 0.2 * rng.standard_normal(HV)).astype(np.float32)
+    add("blk.0.ssm_dt.bias", [HV], 0, dt.tobytes(), dt.astype(np.float64))
+    cw = (0.3 * rng.standard_normal((CONV, K))).astype(np.float32)
+    add("blk.0.ssm_conv1d.weight", [K, CONV], 0, cw.tobytes(), cw.astype(np.float64))
+    nw = (1.0 + 0.05 * rng.standard_normal(HD)).astype(np.float32)
+    add("blk.0.ssm_norm.weight", [HD], 0, nw.tobytes(), nw.astype(np.float64))
+
+    r, dq = _mk_q8_0_ctrl(rng, VAL, D, 0.006)  # Q8_0 [4096, 2048]
+    add("blk.0.ssm_out.weight", [VAL, D], 8, r, dq)
+
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+    ]
+    p = tmp_path / "gdn.gguf"
+    write_gguf_with_data(p, trips, kvs)
+
+    toks = [0, 1, 2, 3, 4]
+    out1 = tmp_path / "run1"
+    r = _run(vbin, "--gguf-gdn", str(p), ",".join(map(str, toks)), str(out1))
+    out = r.stdout + r.stderr
+    if r.returncode != 0 and ("CUDA" in out or "cuInit" in out or "cuMemAlloc" in out
+                              or "cuMemGetInfo" in out):
+        pytest.skip(out.strip().splitlines()[-1] if out.strip() else "no CUDA device")
+    assert r.returncode == 0, out
+    assert "GGUF GDN PASS" in out, out
+
+    Wd = {}
+    Wd["qkv_gate"] = W["blk.0.attn_qkv_gate.weight"]
+    Wd["ba"] = W["blk.0.ssm_beta_alpha.weight"]
+    Wd["dt"] = W["blk.0.ssm_dt.bias"]
+    Wd["ssm_a"] = W["blk.0.ssm_a"]
+    Wd["conv"] = W["blk.0.ssm_conv1d.weight"]
+    Wd["norm"] = W["blk.0.ssm_norm.weight"]
+    Wd["ssm_out"] = W["blk.0.ssm_out.weight"]
+    emb = W["token_embd.weight"]
+
+    ref = _gdn_ref(Wd, emb, toks, tiled=True)
+    grouped = _gdn_ref(Wd, emb, toks, tiled=False)
+    cs = []
+    for i in range(len(toks)):
+        eng = np.fromfile(out1 / f"gdn_{i}.f32", dtype=np.float32)
+        assert eng.size == D
+        cs.append(_cos(eng, ref[i]))
+    print("  GDN step cos:", [f"{c:.6f}" for c in cs])
+    worst = min(cs)
+    assert worst >= 0.9999, (worst, cs)
+    # The engine must use the tiled order: the grouped reference differs clearly.
+    eng0 = np.fromfile(out1 / "gdn_0.f32", dtype=np.float32)
+    assert _cos(eng0, grouped[0]) < 0.999, "grouped V-order should not match"
+
+    # determinism: fresh process, same tokens -> bit-identical outputs
+    out2 = tmp_path / "run2"
+    r2 = _run(vbin, "--gguf-gdn", str(p), ",".join(map(str, toks)), str(out2))
+    assert r2.returncode == 0, (r2.stdout + r2.stderr)
+    for i in range(len(toks)):
+        a = np.fromfile(out1 / f"gdn_{i}.f32", dtype=np.float32)
+        b = np.fromfile(out2 / f"gdn_{i}.f32", dtype=np.float32)
+        assert np.array_equal(a, b), f"step {i} differs between identical runs"

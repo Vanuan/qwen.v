@@ -123,19 +123,18 @@ qwen4_gdn_gates(const float *__restrict__ a, const float *__restrict__ b,
 //
 // The old form walked each row serially inside one thread and re-read the
 // whole 64 KiB head three times, at 326 us/step.
-extern "C" __global__ void __launch_bounds__(256, 4)
-qwen4_gdn_step(float *__restrict__ S,          // [hv][v-dim][k-dim] FP32
-               const float *__restrict__ q,    // [n_k_heads][hd]
-               const float *__restrict__ k,
-               const float *__restrict__ v,    // [n_v_heads][hd]
-               const float *__restrict__ decay,
-               const float *__restrict__ beta,
-               const float *__restrict__ z,    // [n_v_heads][hd]
-               const float *__restrict__ norm_w, // [hd], init 1
-               float *__restrict__ y,          // [n_v_heads][hd]
-               float eps) {
+//
+// `hk` is the K-head paired with this v-head. The `.q4e` checkpoint uses HF's
+// grouped `repeat_interleave(2)` order (`hk = hv >> 1`); the GGUF conversion
+// reorders V-heads to the tiled `(2, 16)` order of `_LinearAttentionVReorderBase`
+// (`hk = hv & 15`). Everything else in the step is layout-independent.
+__device__ __forceinline__ void qwen4_gdn_step_body(
+        float *__restrict__ S, const float *__restrict__ q,
+        const float *__restrict__ k, const float *__restrict__ v,
+        const float *__restrict__ decay, const float *__restrict__ beta,
+        const float *__restrict__ z, const float *__restrict__ norm_w,
+        float *__restrict__ y, float eps, int hk) {
     const int hv = blockIdx.x;
-    const int hk = hv >> 1; /* repeat_interleave(2) */
     const int hd = QWEN4_GDN_HEAD_DIM;
     const int t = threadIdx.x;
     const int warp = t >> 5;
@@ -196,4 +195,24 @@ qwen4_gdn_step(float *__restrict__ S,          // [hv][v-dim][k-dim] FP32
     if (t < hd) {
         y[(size_t)hv * hd + t] = so[t] * red[0] * norm_w[t] * (1.0f / (1.0f + __expf(-zh[t])));
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_gdn_step(float *__restrict__ S, const float *__restrict__ q,
+               const float *__restrict__ k, const float *__restrict__ v,
+               const float *__restrict__ decay, const float *__restrict__ beta,
+               const float *__restrict__ z, const float *__restrict__ norm_w,
+               float *__restrict__ y, float eps) {
+    qwen4_gdn_step_body(S, q, k, v, decay, beta, z, norm_w, y, eps, blockIdx.x >> 1);
+}
+
+// GGUF tiled V-order: v-head `hv` pairs with k-head `hv % 16`.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_gdn_step_tiled(float *__restrict__ S, const float *__restrict__ q,
+                     const float *__restrict__ k, const float *__restrict__ v,
+                     const float *__restrict__ decay, const float *__restrict__ beta,
+                     const float *__restrict__ z, const float *__restrict__ norm_w,
+                     float *__restrict__ y, float eps) {
+    qwen4_gdn_step_body(S, q, k, v, decay, beta, z, norm_w, y, eps,
+                        blockIdx.x & (QWEN4_GDN_HK - 1));
 }
