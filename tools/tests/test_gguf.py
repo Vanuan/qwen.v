@@ -16,9 +16,12 @@ multi-GB artifact:
 import re
 import struct
 import subprocess
+import sys
 
 import numpy as np
 import pytest
+
+import repack
 
 gguf = pytest.importorskip("gguf")
 
@@ -304,3 +307,38 @@ def test_gguf_engram_rejects_q4e(vbin, tmp_path):
     out = r.stdout + r.stderr
     assert r.returncode == 1, out
     assert "expected a Q8_0 GGUF engram" in out, out
+
+
+# ------------------------------------------------------------- kernel parity
+def test_gguf_kernel_parity(tmp_path):
+    """The 7 GGUF GEMVs must match gguf.quants.dequantize on real shapes."""
+    import os
+    import shutil
+
+    if shutil.which("nvcc") is None:
+        pytest.skip("nvcc not installed")
+    repo = repack.REPO
+    env = dict(os.environ, PYTHONPATH=str(repo / "build" / "pydeps"))
+
+    b = subprocess.run(["make", "test-parity-build"], cwd=repo,
+                       capture_output=True, text=True, timeout=1200)
+    assert b.returncode == 0, b.stdout + b.stderr
+
+    fx = tmp_path / "gguf_parity.bin"
+    g = subprocess.run(
+        [sys.executable, str(repo / "tools" / "gen_gguf_parity.py"), "--out", str(fx)],
+        capture_output=True, text=True, env=env, timeout=300)
+    assert g.returncode == 0, g.stdout + g.stderr
+
+    r = subprocess.run([str(repo / "build" / "gpu_parity"), "ggufk", str(fx)],
+                       capture_output=True, text=True, timeout=600)
+    out = r.stdout + r.stderr
+    if r.returncode != 0 and ("no CUDA-capable" in out or "initialization error" in out):
+        pytest.skip(out.strip().splitlines()[-1] if out.strip() else "no CUDA device")
+    assert r.returncode == 0, out
+    assert "PARITY PASS" in out, out
+    for t in ("Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "F32", "BF16"):
+        line = next((ln for ln in out.splitlines() if ln.strip().startswith(t + " [")), None)
+        assert line is not None, (t, out)
+        assert "OK" in line and "FAIL" not in line, (t, line)
+    assert "qsa_deinterleave_qg" in out and "mismatches=0" in out, out

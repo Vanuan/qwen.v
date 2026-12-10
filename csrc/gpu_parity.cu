@@ -963,6 +963,186 @@ static int prefill() {
     return 0;
 }
 
+// ---------------------------------------------------------------- gguf GEMV parity
+//
+// Reads the fixture from tools/gen_gguf_parity.py: real-shape weight matrices in
+// their exact GGUF AoS block layouts + the engine Q8_1 activation + a reference
+// y computed by gguf.quants.dequantize (external oracle).
+
+static uint32_t rd_u32(const uint8_t *&p) { uint32_t v; memcpy(&v, p, 4); p += 4; return v; }
+static uint64_t rd_u64(const uint8_t *&p) { uint64_t v; memcpy(&v, p, 8); p += 8; return v; }
+
+static const char *gguf_tname(uint32_t t) {
+    switch (t) {
+        case 0: return "F32"; case 8: return "Q8_0"; case 12: return "Q4_K";
+        case 13: return "Q5_K"; case 14: return "Q6_K"; case 23: return "IQ4_XS";
+        case 30: return "BF16"; default: return "?";
+    }
+}
+
+static void gguf_bench();
+
+static int ggufk(const char *path) {
+    printf("[ggufk]\n");
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "ggufk: cannot open %s\n", path); return g_fail = 1; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> buf(sz);
+    if (fread(buf.data(), 1, sz, f) != (size_t)sz) { fclose(f); return g_fail = 1; }
+    fclose(f);
+
+    const uint8_t *p = buf.data();
+    if (memcmp(p, "Q4GK", 4) != 0) { fprintf(stderr, "ggufk: bad magic\n"); return g_fail = 1; }
+    p += 4;
+    uint32_t ver = rd_u32(p), nc = rd_u32(p);
+    if (ver != 1) { fprintf(stderr, "ggufk: bad version %u\n", ver); return g_fail = 1; }
+
+    for (uint32_t ci = 0; ci < nc; ++ci) {
+        uint32_t type = rd_u32(p);
+        int n_in = (int)rd_u32(p), n_out = (int)rd_u32(p);
+        uint32_t pad = rd_u32(p), has_q8 = rd_u32(p);
+        uint64_t wbytes = rd_u64(p);
+        const uint8_t *wsrc = p; p += pad + wbytes;
+        const float *xsrc = reinterpret_cast<const float *>(p); p += (size_t)n_in * 4;
+        const int8_t *q8src = nullptr; const float *d8src = nullptr, *s8src = nullptr;
+        if (has_q8) {
+            q8src = reinterpret_cast<const int8_t *>(p); p += n_in;
+            d8src = reinterpret_cast<const float *>(p); p += (size_t)(n_in / 32) * 4;
+            s8src = reinterpret_cast<const float *>(p); p += (size_t)(n_in / 32) * 4;
+        }
+        const float *yref = reinterpret_cast<const float *>(p); p += (size_t)n_out * 4;
+
+        void *dW; CK(cudaMalloc(&dW, pad + wbytes));
+        CK(cudaMemcpy(dW, wsrc, pad + wbytes, cudaMemcpyHostToDevice));
+        uint8_t *dw = reinterpret_cast<uint8_t *>(dW) + pad;
+        float *dx, *dy; int8_t *dq8 = nullptr; float *dd8 = nullptr, *ds8 = nullptr;
+        CK(cudaMalloc(&dx, (size_t)n_in * 4));
+        CK(cudaMalloc(&dy, (size_t)n_out * 4));
+        CK(cudaMemcpy(dx, xsrc, (size_t)n_in * 4, cudaMemcpyHostToDevice));
+        const int grid = (n_out + 31) / 32;
+        const int grid6 = (n_out + 55) / 56;  // Q6_K: 7 rows/warp
+        if (has_q8) {
+            const int nb = n_in / 32;
+            CK(cudaMalloc(&dq8, n_in));
+            CK(cudaMalloc(&dd8, (size_t)nb * 4));
+            CK(cudaMalloc(&ds8, (size_t)nb * 4));
+            CK(cudaMemcpy(dq8, q8src, n_in, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dd8, d8src, (size_t)nb * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(ds8, s8src, (size_t)nb * 4, cudaMemcpyHostToDevice));
+        }
+
+        double thresh = 0.99999;
+        const char *name = gguf_tname(type);
+        if (type == 8) {         // Q8_0
+            qwen4_gemv_gguf_q8_0<<<grid, 256>>>(dw, dq8, dd8, n_in, n_out, dy);
+        } else if (type == 12) { // Q4_K
+            qwen4_gemv_gguf_q4_k<<<grid, 256>>>(dw, dq8, dd8, ds8, n_in, n_out, dy);
+        } else if (type == 13) { // Q5_K
+            qwen4_gemv_gguf_q5_k<<<grid, 256>>>(dw, dq8, dd8, ds8, n_in, n_out, dy);
+        } else if (type == 14) { // Q6_K
+            qwen4_gemv_gguf_q6_k<<<grid6, 256>>>(dw, dq8, dd8, n_in, n_out, dy);
+        } else if (type == 23) { // IQ4_XS
+            qwen4_gemv_gguf_iq4_xs<<<grid, 256>>>(dw, dq8, dd8, n_in, n_out, dy);
+        } else if (type == 0) {  // F32
+            qwen4_gemv_gguf_f32<<<grid, 256>>>(reinterpret_cast<const float *>(dw), dx, n_in, n_out, dy);
+        } else if (type == 30) { // BF16
+            qwen4_gemv_gguf_bf16<<<grid, 256>>>(reinterpret_cast<const uint16_t *>(dw), dx, n_in, n_out, dy);
+        } else {
+            printf("  unknown type %u\n", type); g_fail = 1;
+        }
+        CK(cudaDeviceSynchronize());
+
+        std::vector<float> yg(n_out);
+        CK(cudaMemcpy(yg.data(), dy, (size_t)n_out * 4, cudaMemcpyDeviceToHost));
+        std::vector<double> ref(n_out);
+        for (int i = 0; i < n_out; ++i) ref[i] = (double)yref[i];
+        char label[128];
+        snprintf(label, sizeof(label), "%s [%d,%d]%s", name, n_out, n_in,
+                 pad ? " unaligned" : "");
+        report(label, yg.data(), ref.data(), n_out, thresh);
+
+        cudaFree(dW); cudaFree(dx); cudaFree(dy);
+        if (dq8) cudaFree(dq8);
+        if (dd8) cudaFree(dd8);
+        if (ds8) cudaFree(ds8);
+    }
+
+    // QSA deinterleave: fused [h_q|h_gate] -> contiguous q/gate.
+    {
+        const int HQ = QWEN4_QSA_HQ, HD = QWEN4_QSA_HEAD_DIM;
+        std::vector<float> x(HQ * 2 * HD);
+        for (auto &v : x) v = rf();
+        float *dx, *dq, *dga;
+        CK(cudaMalloc(&dx, x.size() * 4)); CK(cudaMalloc(&dq, HQ * HD * 4)); CK(cudaMalloc(&dga, HQ * HD * 4));
+        CK(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+        qwen4_qsa_deinterleave_qg<<<(HQ * HD + 255) / 256, 256>>>(dx, dq, dga, HQ, HD);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> q(HQ * HD), ga(HQ * HD);
+        CK(cudaMemcpy(q.data(), dq, HQ * HD * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ga.data(), dga, HQ * HD * 4, cudaMemcpyDeviceToHost));
+        int bad = 0;
+        for (int h = 0; h < HQ; ++h)
+            for (int d = 0; d < HD; ++d) {
+                if (q[h * HD + d] != x[h * 2 * HD + d]) ++bad;
+                if (ga[h * HD + d] != x[h * 2 * HD + HD + d]) ++bad;
+            }
+        printf("  %-28s mismatches=%d\n", "qsa_deinterleave_qg", bad);
+        if (bad) g_fail = 1;
+        cudaFree(dx); cudaFree(dq); cudaFree(dga);
+    }
+
+    gguf_bench();
+    return g_fail;
+}
+
+// Isolated GDDR5 bandwidth per GGUF GEMV. Sizes chosen so each matrix is a few
+// hundred MiB (q6_k is the real 397.9 MiB lm_head). Best-of-5, CUDA events.
+static void gguf_bench() {
+    struct Case { uint32_t type; int n_in; int n_out; const char *name; };
+    const Case cases[] = {
+        {14, 2048, 248320, "Q6_K"},    // lm_head [248320,2048] 397.9 MiB
+        {8, 2048, 123392, "Q8_0"},     // ~256 MiB
+        {13, 2048, 190650, "Q5_K"},    // ~256 MiB
+        {23, 2048, 246723, "IQ4_XS"},  // ~256 MiB
+    };
+    printf("[gguf bench]\n");
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    for (auto &c : cases) {
+        const int be = (c.type == 8) ? 32 : 256;
+        const int ts = (c.type == 8) ? 34 : (c.type == 13) ? 176 : (c.type == 14) ? 210 : 136;
+        const size_t bytes = (size_t)c.n_out * (c.n_in / be) * ts;
+        void *dW; int8_t *dq8; float *dd8, *ds8, *dy;
+        CK(cudaMalloc(&dW, bytes)); CK(cudaMemset(dW, 0x11, bytes));
+        CK(cudaMalloc(&dq8, c.n_in)); CK(cudaMalloc(&dd8, (c.n_in / 32) * 4));
+        CK(cudaMalloc(&ds8, (c.n_in / 32) * 4)); CK(cudaMalloc(&dy, (size_t)c.n_out * 4));
+        CK(cudaMemset(dq8, 0x01, c.n_in));
+        CK(cudaMemset(dd8, 0, (c.n_in / 32) * 4));
+        CK(cudaMemset(ds8, 0, (c.n_in / 32) * 4));
+        const int grid = (c.n_out + 31) / 32;
+        const int grid6 = (c.n_out + 55) / 56;
+        double best = 1e30;
+        for (int rep = 0; rep < 5; ++rep) {
+            CK(cudaEventRecord(e0, 0));
+            for (int it = 0; it < 20; ++it) {
+                if (c.type == 8) qwen4_gemv_gguf_q8_0<<<grid, 256>>>((uint8_t *)dW, dq8, dd8, c.n_in, c.n_out, dy);
+                else if (c.type == 13) qwen4_gemv_gguf_q5_k<<<grid, 256>>>((uint8_t *)dW, dq8, dd8, ds8, c.n_in, c.n_out, dy);
+                else if (c.type == 14) qwen4_gemv_gguf_q6_k<<<grid6, 256>>>((uint8_t *)dW, dq8, dd8, c.n_in, c.n_out, dy);
+                else qwen4_gemv_gguf_iq4_xs<<<grid, 256>>>((uint8_t *)dW, dq8, dd8, c.n_in, c.n_out, dy);
+            }
+            CK(cudaEventRecord(e1, 0));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+            double gbs = (double)bytes * 20.0 / (ms * 1e6);
+            if (gbs < best) best = gbs;
+        }
+        printf("  %-6s [%d,%d] %8.1f MiB  %6.1f GB/s\n", c.name, c.n_out, c.n_in,
+               bytes / 1048576.0, best);
+        cudaFree(dW); cudaFree(dq8); cudaFree(dd8); cudaFree(ds8); cudaFree(dy);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+}
+
 // ---------------------------------------------------------------- entry
 
 // Isolated per-expert Q3_K chain timed with CUDA events: gate gemm + up gemm +
@@ -1067,6 +1247,8 @@ int main(int argc, char **argv) {
     const char *t = argc > 1 ? argv[1] : "all";
     printf("GPU parity harness (%s)\n", t);
     if (!strcmp(t,"q3k")) { q3kbench(); printf("PARITY PASS\n"); return 0; }
+    if (!strcmp(t,"ggufk")) { int rc = ggufk(argc > 2 ? argv[2] : "build/gguf_parity.bin");
+        printf("%s\n", rc ? "PARITY FAIL" : "PARITY PASS"); return rc ? 1 : 0; }
     if (!strcmp(t,"hcple")||!strcmp(t,"all")) hcple();
     if (!strcmp(t,"gdn")||!strcmp(t,"all")) gdn();
     if (!strcmp(t,"qsa")||!strcmp(t,"all")) qsa();

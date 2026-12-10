@@ -8,11 +8,11 @@ CSRC_OBJ := src/avx2_moe.o
 
 CU_SRCS := csrc/kernels_all.cu csrc/gemv_sm61.cu csrc/hc_mix_sm61.cu \
            csrc/router_sm61.cu csrc/gdn_sm61.cu csrc/prefill_sm61.cu \
-           csrc/ple_sm61.cu \
+           csrc/ple_sm61.cu csrc/gguf_sm61.cu \
            csrc/qsa_sm61.cu csrc/aux_sm61.cu \
            csrc/common_sm61.cuh csrc/moe_packet.cuh csrc/qwen4_dims.cuh csrc/api.h
 
-.PHONY: all preflight consts kernels gate0 gate0-params cubin driver test-engram bench-gemv clean test-parity-build test-hc-ple test-gdn test-qsa test-moe test-prefill-kernels probe-vram parity determinism check-ckpt pack pack-hf check-hf synthetic-full
+.PHONY: all preflight consts kernels gate0 gate0-params cubin driver test-engram bench-gemv clean test-parity-build test-hc-ple test-gdn test-qsa test-moe test-prefill-kernels test-gguf-kernels probe-vram parity determinism check-ckpt pack pack-hf check-hf synthetic-full
 
 all: gate0
 
@@ -89,6 +89,11 @@ test-moe: build/gpu_parity
 # Step 2 prefill kernels: tier-A parity on the batched GEMM/quant/gdn kernels.
 test-prefill-kernels: build/gpu_parity
 	./build/gpu_parity prefill
+
+# Phase 2a GGUF GEMV kernels: parity vs gguf.quants.dequantize + bandwidth report.
+test-gguf-kernels: build/gpu_parity
+	PYTHONPATH=build/pydeps $(PY) tools/gen_gguf_parity.py --out build/gguf_parity.bin
+	./build/gpu_parity ggufk build/gguf_parity.bin
 
 # G4.4 / G5.1 / G5.2 — need the Option-2 artifacts (and, for parity, oracle dumps).
 CORE_BIN   ?= build/full/qwen4_core.q4e

@@ -33,6 +33,9 @@ KERNELS = (
     "qwen4_quant_q8_1_batch", "qwen4_shared_expert_gate_batch",
     "qwen4_quant_q8k_from_pkt",
     "qwen4_zero_f32",
+    "qwen4_gemv_gguf_q8_0", "qwen4_gemv_gguf_q4_k", "qwen4_gemv_gguf_q5_k",
+    "qwen4_gemv_gguf_q6_k", "qwen4_gemv_gguf_iq4_xs", "qwen4_gemv_gguf_f32",
+    "qwen4_gemv_gguf_bf16", "qwen4_qsa_deinterleave_qg",
 )
 
 pytestmark = pytest.mark.skipif(NVCC is None, reason="nvcc not installed")

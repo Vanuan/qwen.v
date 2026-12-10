@@ -9,6 +9,13 @@ TOOLS = Path(__file__).resolve().parents[1]
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+# test_gguf / test_q3k need the vendored `gguf` package; expose it so a plain
+# `python3 -m pytest tools/tests` (make gate0) exercises them instead of
+# silently module-skipping.
+_DEPS = TOOLS.parent / "build" / "pydeps"
+if _DEPS.is_dir() and str(_DEPS) not in sys.path:
+    sys.path.insert(0, str(_DEPS))
+
 import repack  # noqa: E402
 
 REPO = repack.REPO

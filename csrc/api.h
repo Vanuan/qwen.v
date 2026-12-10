@@ -190,6 +190,34 @@ QW4_KERNEL void qwen4_gdn_step_batch(float *S, const float *q, const float *k,
                                     const float *norm_w, float *y, int b,
                                     float eps);
 
+/* ---- GGUF AoS block GEMVs (Phase 2a) ----------------------------------- */
+// Untouched on-disk GGUF block layouts against Q8_1 activations (q8/d8, and s8
+// = d8*sum(q8) for the K-quants' min term). Same geometry as qwen4_gemv_q4_0:
+// block = 256, 4 rows/warp, grid.x = ceil(n_out / 32).
+QW4_KERNEL void qwen4_gemv_gguf_q8_0(const uint8_t *w, const int8_t *q8,
+                                     const float *d8, int n_in, int n_out,
+                                     float *y);
+QW4_KERNEL void qwen4_gemv_gguf_q4_k(const uint8_t *w, const int8_t *q8,
+                                     const float *d8, const float *s8,
+                                     int n_in, int n_out, float *y);
+QW4_KERNEL void qwen4_gemv_gguf_q5_k(const uint8_t *w, const int8_t *q8,
+                                     const float *d8, const float *s8,
+                                     int n_in, int n_out, float *y);
+QW4_KERNEL void qwen4_gemv_gguf_q6_k(const uint8_t *w, const int8_t *q8,
+                                     const float *d8, int n_in, int n_out,
+                                     float *y);
+QW4_KERNEL void qwen4_gemv_gguf_iq4_xs(const uint8_t *w, const int8_t *q8,
+                                       const float *d8, int n_in, int n_out,
+                                       float *y);
+QW4_KERNEL void qwen4_gemv_gguf_f32(const float *w, const float *x, int n_in,
+                                    int n_out, float *y);
+QW4_KERNEL void qwen4_gemv_gguf_bf16(const uint16_t *w, const float *x,
+                                     int n_in, int n_out, float *y);
+
+// Split a fused per-head [q(HD) | gate(HD)] projection into contiguous q/gate.
+QW4_KERNEL void qwen4_qsa_deinterleave_qg(const float *x, float *q, float *gate,
+                                          int n_heads, int head_dim);
+
 /* ---- activations / plumbing -------------------------------------------- */
 
 QW4_KERNEL void qwen4_quant_q8_1(const float *x, int8_t *q, float *d,

@@ -13,4 +13,5 @@
 #include "ple_sm61.cu"
 #include "gdn_sm61.cu"
 #include "prefill_sm61.cu"
+#include "gguf_sm61.cu"
 #include "aux_sm61.cu"
