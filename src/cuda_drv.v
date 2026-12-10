@@ -490,6 +490,8 @@ fn main() {
 		'--serve' { cmd_serve(args[2..]) }
 		'--profile-stages' { cmd_profile_stages(args[2..]) }
 		'--bench-pcie' { cmd_bench_pcie(args[2..]) }
+		'--gguf-check' { cmd_gguf_check(args[2..]) }
+		'--gguf-engram-test' { cmd_gguf_engram_test(args[2..]) }
 		'--version' {
 			println('qwen4_gp107 v${qwen4_version} fixed ${f64(fixed_bytes) / 1048576.0:.1f} MiB')
 		}

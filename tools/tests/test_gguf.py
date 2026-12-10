@@ -1,0 +1,306 @@
+"""Phase 1 GGUF v3 loader gates.
+
+Two independent synthetic writers exercise `src/gguf.v` without downloading any
+multi-GB artifact:
+
+* A tiny hand-rolled GGUF v3 header writer emits one tensor of every ggml type
+  the engine references, plus an MTP `blk.40.*` tensor and a routed-expert
+  tensor, so we can assert the parser's type table, alignment handling, routed
+  byte accounting, and PLE cross-check against `src/consts.v`.
+* `gguf.GGUFWriter` (the upstream Python library) emits a small real Q8_0
+  `per_layer_token_embd.weight` table; `--gguf-engram-test` reads it through the
+  production `O_DIRECT` + `io_uring` ring and dumps its 16-row Q8_1 packet, which
+  we compare byte-for-byte against an independent NumPy decode.
+"""
+
+import re
+import struct
+import subprocess
+
+import numpy as np
+import pytest
+
+gguf = pytest.importorskip("gguf")
+
+# ggml_type id -> (name, elements_per_block, bytes_per_block)
+GGML_TYPES = {
+    0: ("F32", 1, 4),
+    1: ("F16", 1, 2),
+    30: ("BF16", 1, 2),
+    2: ("Q4_0", 32, 18),
+    8: ("Q8_0", 32, 34),
+    12: ("Q4_K", 256, 144),
+    13: ("Q5_K", 256, 176),
+    14: ("Q6_K", 256, 210),
+    16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74),
+    18: ("IQ3_XXS", 256, 98),
+    21: ("IQ3_S", 256, 110),
+    22: ("IQ2_S", 256, 82),
+    23: ("IQ4_XS", 256, 136),
+    29: ("IQ1_M", 256, 56),
+}
+
+# GGUF metadata value type ids
+_U8, _U32, _F32, _STR, _ARR = 0, 4, 6, 8, 9
+_I64 = 11
+
+
+def _gstr(s: str) -> bytes:
+    b = s.encode()
+    return struct.pack("<Q", len(b)) + b
+
+
+def _kv_str(key: str, val: str) -> bytes:
+    return _gstr(key) + struct.pack("<I", _STR) + _gstr(val)
+
+
+def _kv_u32(key: str, val: int) -> bytes:
+    return _gstr(key) + struct.pack("<I", _U32) + struct.pack("<I", val)
+
+
+def _kv_f32(key: str, val: float) -> bytes:
+    return _gstr(key) + struct.pack("<I", _F32) + struct.pack("<f", val)
+
+
+def _kv_i64_array(key: str, vals) -> bytes:
+    out = _gstr(key) + struct.pack("<I", _ARR) + struct.pack("<I", _I64)
+    out += struct.pack("<Q", len(vals))
+    for v in vals:
+        out += struct.pack("<q", int(v))
+    return out
+
+
+def _kv_str_array(key: str, vals) -> bytes:
+    out = _gstr(key) + struct.pack("<I", _ARR) + struct.pack("<I", _STR)
+    out += struct.pack("<Q", len(vals))
+    for v in vals:
+        out += _gstr(v)
+    return out
+
+
+def _align_up(x: int, a: int) -> int:
+    return (x + a - 1) // a * a
+
+
+def write_synthetic_gguf(path, tensors, kvs, alignment=32):
+    """Write a minimal but well-formed GGUF v3 file.
+
+    `tensors` is a list of (name, [ne0, ...], ggml_type_id). Tensor payloads are
+    zero-filled; the loader never reads them here, only the info table.
+    """
+    header = b"GGUF" + struct.pack("<I", 3)
+    header += struct.pack("<Q", len(tensors)) + struct.pack("<Q", len(kvs))
+    for k, v in kvs:
+        header += v
+
+    # Assign relative offsets now that sizes are known.
+    rel = 0
+    infos, payload = b"", b""
+    for name, dims, gtype in tensors:
+        _, be, bb = GGML_TYPES[gtype]
+        n = 1
+        for d in dims:
+            n *= d
+        assert n % be == 0, f"{name}: {n} not a multiple of block {be}"
+        nbytes = (n // be) * bb
+        infos += _gstr(name) + struct.pack("<I", len(dims))
+        for d in dims:
+            infos += struct.pack("<Q", d)
+        infos += struct.pack("<I", gtype) + struct.pack("<Q", rel)
+        rel += _align_up(nbytes, alignment)
+    header += infos
+
+    data_start = _align_up(len(header), alignment)
+    pad = data_start - len(header)
+    path.write_bytes(header + b"\x00" * (pad + rel))
+    return data_start, rel
+
+
+def _run(vbin, *args):
+    return subprocess.run([str(vbin), *args], capture_output=True, text=True, timeout=300)
+
+
+# ------------------------------------------------------------------ header
+
+
+def _mixed_file(path, multipliers=None):
+    tensors = []
+    for tid, (name, be, _bb) in GGML_TYPES.items():
+        tensors.append((f"t.{name}", [be], tid))
+    # MTP head (must parse but be excluded from validation) and a routed expert.
+    tensors.append(("blk.40.mtp_test.weight", [32], 8))
+    tensors.append(("blk.0.ffn_gate_exps.weight", [32], 8))
+
+    from repack import model, ple_metadata
+
+    mults, offsets, sizes = ple_metadata(model("full"))
+    m = multipliers if multipliers is not None else mults
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+        ("qwen4exp.rope.freq_base", _kv_f32("qwen4exp.rope.freq_base", 1e7)),
+        ("tokenizer.ggml.eos_token_id", _kv_u32("tokenizer.ggml.eos_token_id", 248046)),
+        ("qwen4exp.ple.layer_multipliers", _kv_i64_array("qwen4exp.ple.layer_multipliers", m)),
+        ("qwen4exp.ple.head_offsets", _kv_i64_array("qwen4exp.ple.head_offsets", offsets)),
+        ("qwen4exp.ple.head_vocab_sizes", _kv_i64_array("qwen4exp.ple.head_vocab_sizes", sizes)),
+    ]
+    return write_synthetic_gguf(path, tensors, kvs)
+
+
+def test_gguf_check_all_types(vbin, tmp_path):
+    p = tmp_path / "mixed.gguf"
+    data_start, rel = _mixed_file(p)
+    r = _run(vbin, "--gguf-check", str(p))
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+
+    assert re.search(r"v3 tensors=17 kv=7 align=32", out), out
+    assert f"data_start={data_start}" in out, out
+    assert "arch=qwen4exp" in out, out
+    assert re.search(r"rope_freq_base=1e\+?0?7", out), out
+    assert "eos=248046" in out, out
+    assert "block_count=41" in out, out
+    # One routed expert tensor (Q8_0, 1 block) is the only `_exps.` payload.
+    assert re.search(r"routed_exps=34 bytes", out), out
+    for name, _be, _bb in GGML_TYPES.values():
+        assert f"{name}:" in out, out
+    # PLE constants match src/consts.v.
+    assert "consts_match=true" in out, out
+
+
+def test_gguf_check_explicit_alignment_64(vbin, tmp_path):
+    p = tmp_path / "align64.gguf"
+    tensors = [("w", [256], 12)]
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("general.alignment", _kv_u32("general.alignment", 64)),
+    ]
+    data_start, _rel = write_synthetic_gguf(p, tensors, kvs, alignment=64)
+    r = _run(vbin, "--gguf-check", str(p))
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert "align=64" in out, out
+    assert f"data_start={data_start}" in out, out
+    assert data_start % 64 == 0, data_start
+
+
+def test_gguf_validate_rejects_ple_mismatch(vbin, tmp_path):
+    p = tmp_path / "badple.gguf"
+    _mixed_file(p, multipliers=[1, 2, 3])
+    r = _run(vbin, "--gguf-check", str(p), "--validate")
+    out = r.stdout + r.stderr
+    assert "consts_match=false" in out, out
+    assert r.returncode == 1, out
+    assert "PLE hash constants disagree" in out, out
+
+
+def test_gguf_check_streams_large_kv_section(vbin, tmp_path):
+    """A tokenizer-sized string array (>1 MiB) must be skipped across chunk refills."""
+    p = tmp_path / "bigkv.gguf"
+    tokens = [f"tok_{i:06d}_abcdefghijklmnop" for i in range(40000)]
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("tokenizer.ggml.tokens", _kv_str_array("tokenizer.ggml.tokens", tokens)),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+    ]
+    tensors = [("blk.0.ffn_gate_exps.weight", [32], 8)]
+    data_start, _rel = write_synthetic_gguf(p, tensors, kvs)
+    assert p.stat().st_size > 1 << 20, "KV section must exceed one 1 MiB chunk"
+    r = _run(vbin, "--gguf-check", str(p))
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert "v3 tensors=1 kv=3" in out, out
+    assert "block_count=41" in out, out
+    assert f"data_start={data_start}" in out, out
+    assert "routed_exps=34 bytes" in out, out
+
+
+def test_gguf_check_reports_missing_tensor(vbin, tmp_path):
+    """A structurally valid header still fails validation on the tensor map."""
+    p = tmp_path / "mixed.gguf"
+    _mixed_file(p)
+    r = _run(vbin, "--gguf-check", str(p), "--validate")
+    out = r.stdout + r.stderr
+    # It got past arch / block_count / PLE and stopped at the first missing map
+    # tensor, proving blk.40.* was skipped rather than tripping validation.
+    assert r.returncode == 1, out
+    assert "missing tensor output.weight" in out, out
+
+
+# ------------------------------------------------------------------ engram
+
+
+def _write_ngram_q8(path, rows=64, seed=7):
+    from gguf.quants import quantize
+
+    rng = np.random.default_rng(seed)
+    data = (rng.standard_normal((rows, 128)).astype(np.float32) * 0.1)
+    q = quantize(data, gguf.GGMLQuantizationType.Q8_0)
+    w = gguf.GGUFWriter(str(path), "qwen4exp")
+    w.add_uint32("split.no", 0)
+    w.add_tensor("per_layer_token_embd.weight", q, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return data
+
+
+def _expected_q8_1(path, rows=16):
+    from gguf.quants import dequantize
+
+    r = gguf.GGUFReader(str(path))
+    t = r.tensors[0]
+    deq = dequantize(np.ascontiguousarray(t.data).reshape(-1), gguf.GGMLQuantizationType.Q8_0)
+    vals = deq.reshape(-1, 128)[:rows].reshape(-1).astype(np.float64)
+    n = vals.size // 32
+    q8 = np.zeros(vals.size, dtype=np.int8)
+    d8 = np.zeros(n, dtype=np.float32)
+    s8 = np.zeros(n, dtype=np.float32)
+    for bi in range(n):
+        v = vals[bi * 32:(bi + 1) * 32]
+        amax = np.max(np.abs(v))
+        if amax == 0:
+            continue
+        d = np.float32(amax / 127.0)
+        q = np.clip(np.rint(v / d), -128, 127).astype(np.int32)
+        q8[bi * 32:(bi + 1) * 32] = q.astype(np.int8)
+        d8[bi] = d
+        s8[bi] = d * np.float32(q.sum())
+    return q8, d8, s8
+
+
+def test_gguf_engram_q8_0_roundtrip(vbin, tmp_path):
+    p = tmp_path / "ngram.gguf"
+    _write_ngram_q8(p)
+    dump = tmp_path / "q8.bin"
+    r = _run(vbin, "--gguf-engram-test", str(p), "--dump", str(dump))
+    out = r.stdout + r.stderr
+    if r.returncode != 0 and "O_DIRECT" in out:
+        pytest.skip(f"filesystem lacks O_DIRECT: {out}")
+    assert r.returncode == 0, out
+    assert "format: Q8_0 row_bytes=136" in out, out
+    assert "data_start=" in out, out
+    assert re.search(r"cached delta [-\d.]+ MiB rss delta [-\d.]+ MiB", out), out
+    assert "GGUF ENGRAM TEST PASS" in out, out
+
+    got = np.fromfile(dump, dtype=np.uint8)
+    assert got.size == 2560, got.size
+    eq8, ed8, es8 = _expected_q8_1(p)
+    gq8 = got[:2048].view(np.int8)
+    gd8 = got[2048:2304].view(np.float32)
+    gs8 = got[2304:].view(np.float32)
+    assert np.array_equal(gq8, eq8)
+    assert np.array_equal(gd8, ed8)
+    assert np.array_equal(gs8, es8)
+
+
+def test_gguf_engram_rejects_q4e(vbin, tmp_path):
+    """The dual-format reader must not mistake a plain `.q4e` blob for Q8_0."""
+    p = tmp_path / "fake.q4e"
+    p.write_bytes(np.arange(64 * 72, dtype=np.uint8).tobytes())
+    r = _run(vbin, "--gguf-engram-test", str(p))
+    out = r.stdout + r.stderr
+    assert r.returncode == 1, out
+    assert "expected a Q8_0 GGUF engram" in out, out

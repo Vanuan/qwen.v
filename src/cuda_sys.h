@@ -50,6 +50,22 @@ static inline int qw4_write_file(const char *path, const void *p, unsigned long 
     return w == (size_t)n ? 0 : -1;
 }
 
+// Read-only zero-copy view of a GGUF tensor (host tensors: token_embd + routed
+// experts). `off` must be page-aligned; `len` covers the tensor plus any tail.
+static inline void *qw4_mmap_file(int fd, unsigned long long off, unsigned long long len) {
+    void *p = mmap(NULL, (size_t)len, PROT_READ, MAP_PRIVATE, fd, (off_t)off);
+    return (p == MAP_FAILED) ? NULL : p;
+}
+static inline int qw4_munmap_file(void *p, unsigned long long len) {
+    return munmap(p, (size_t)len);
+}
+static inline unsigned long long qw4_lseek_size(int fd) {
+    off_t cur = lseek(fd, 0, SEEK_CUR);
+    off_t end = lseek(fd, 0, SEEK_END);
+    if (cur >= 0) lseek(fd, cur, SEEK_SET);
+    return (unsigned long long)end;
+}
+
 // Router weights reach the GPU as AoS Q8_0 blocks [rows][nb][34]; the scorer
 // wants [qs: rows*nb*32][d: rows*nb*2] so every lane reads contiguous codes.
 // `src` and `dst` must be disjoint (both live in the pinned prefill staging).
@@ -124,6 +140,13 @@ static inline float qw4_bits_to_f32(unsigned bits) {
     union { unsigned u; float f; } v;
     v.u = bits;
     return v.f;
+}
+
+// Reinterpret a 64-bit payload as an IEEE-754 double (GGUF F64 metadata).
+static inline double qw4_bits_to_f64(unsigned long long bits) {
+    union { unsigned long long u; double d; } v;
+    v.u = bits;
+    return v.d;
 }
 
 // One PLE n-gram row id, bit-identical to

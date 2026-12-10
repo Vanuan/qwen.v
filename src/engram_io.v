@@ -113,10 +113,16 @@ pub:
 }
 
 pub fn engram_row_span(row i64) RowSpan {
-	off := row * i64(engram_bpr)
-	lba := off & ~i64(engram_page - 1)
-	in_slot := u32(off & i64(engram_page - 1))
-	need := in_slot + u32(engram_bpr)
+	return engram_row_span_fmt(row, i64(engram_bpr), 0)
+}
+
+// Generalized row addressing for either the Q4_0 `.q4e` store (72 B/row,
+// data_start 0) or the Q8_0 `ngram-Q8_0.gguf` store (136 B/row, data_start 192).
+pub fn engram_row_span_fmt(row i64, bpr i64, data_start u64) RowSpan {
+	base := i64(data_start) + row * bpr
+	lba := base & ~i64(engram_page - 1)
+	in_slot := u32(base & i64(engram_page - 1))
+	need := in_slot + u32(bpr)
 	read_len := if need <= u32(engram_page) { u32(engram_page) } else { u32(engram_slot_bytes) }
 	return RowSpan{
 		lba:      lba
@@ -133,6 +139,12 @@ pub mut:
 	ring_fd     int = -1
 	backend     EngramBackend = .pread
 	uring_errno int
+
+	// On-disk row format: Q4_0 `.q4e` (72 B, data_start 0) or Q8_0 GGUF (136 B,
+	// data_start 192). `q8_0` selects the unpack branch in gather_q8_1.
+	row_bytes  u32 = engram_bpr
+	data_start u64
+	q8_0       bool
 
 	// 32 x 8 KiB staging. Either owned (posix_memalign) or supplied by the arena
 	// (cuMemHostAlloc with CU_MEMHOSTALLOC_DEVICEMAP).
@@ -171,6 +183,11 @@ pub mut:
 @[inline]
 fn (io &EngramIo) slot_ptr(slot int) voidptr {
 	return ptr_off(io.ring, i64(slot) * i64(engram_slot_bytes))
+}
+
+@[inline]
+fn (io &EngramIo) row_span(row i64) RowSpan {
+	return engram_row_span_fmt(row, i64(io.row_bytes), io.data_start)
 }
 
 fn (mut io EngramIo) free_ring() {
@@ -272,6 +289,7 @@ fn (mut io EngramIo) try_uring() bool {
 
 pub fn engram_io_open(path string, ring_base voidptr) !EngramIo {
 	mut io := EngramIo{}
+	io.detect_format(path)
 	fd := C.qw4_open_rdonly_direct(path.str)
 	if fd < 0 {
 		return error('open(${path}, O_DIRECT) failed: errno ${c_errno()}')
@@ -300,6 +318,27 @@ pub fn engram_io_open(path string, ring_base voidptr) !EngramIo {
 
 	io.try_uring()
 	return io
+}
+
+// Peek the file header: a valid GGUF with `per_layer_token_embd.weight` Q8_0 is
+// the 136 B/row ngram table; anything else is our Q4_0 `.q4e` store (72 B/row).
+fn (mut io EngramIo) detect_format(path string) {
+	g := gguf_open(path) or {
+		io.row_bytes = engram_bpr
+		io.data_start = 0
+		io.q8_0 = false
+		return
+	}
+	idx := g.find('per_layer_token_embd.weight')
+	if idx >= 0 && g.tensors[idx].gtype == ggml_q8_0 && g.tensors[idx].dims[0] == u64(engram_dim) {
+		io.q8_0 = true
+		io.row_bytes = u32(engram_dim / 32 * 34) // 4 Q8_0 blocks = 136 B
+		io.data_start = g.data_start
+	} else {
+		io.row_bytes = engram_bpr
+		io.data_start = 0
+		io.q8_0 = false
+	}
 }
 
 fn (mut io EngramIo) acquire() !int {
@@ -346,7 +385,7 @@ fn (mut io EngramIo) reap() int {
 }
 
 fn (mut io EngramIo) submit_pread(slot int, span RowSpan) {
-	io.need[slot] = span.in_slot + u32(engram_bpr)
+	io.need[slot] = span.in_slot + io.row_bytes
 	n := C.qw4_pread(io.fd, io.slot_ptr(slot), u64(span.read_len), span.lba)
 	io.res[slot] = n
 	io.busy[slot] = false
@@ -361,7 +400,7 @@ fn (mut io EngramIo) fill_sqe(slot int, span RowSpan) {
 	C.qw4_sqe_read_fixed(sqe, io.fd, io.slot_ptr(slot), span.read_len, u64(span.lba), 0, u64(slot))
 	C.qw4_ring_store_plain(io.sq_base, io.sq_array_off + idx * 4, idx)
 	C.qw4_ring_store_release(io.sq_base, io.sq_tail_off, tail + 1)
-	io.need[slot] = span.in_slot + u32(engram_bpr)
+	io.need[slot] = span.in_slot + io.row_bytes
 	io.in_slot[slot] = span.in_slot
 }
 
@@ -407,7 +446,7 @@ fn (mut io EngramIo) wait_slot(slot int) ! {
 // Begin one row read; returns the slot it will land in. Up to 32 can be in
 // flight, which is what the token-loop prefetch uses.
 pub fn (mut io EngramIo) begin_row(row i64) !int {
-	span := engram_row_span(row)
+	span := io.row_span(row)
 	slot := io.acquire()!
 	io.in_slot[slot] = span.in_slot
 	if io.backend == .uring {
@@ -433,7 +472,7 @@ pub fn (mut io EngramIo) begin_row(row i64) !int {
 pub fn (mut io EngramIo) finish_row(slot int, dst voidptr) ! {
 	io.wait_slot(slot)!
 	unsafe {
-		C.memcpy(dst, ptr_off(io.slot_ptr(slot), i64(io.in_slot[slot])), u32(engram_bpr))
+		C.memcpy(dst, ptr_off(io.slot_ptr(slot), i64(io.in_slot[slot])), io.row_bytes)
 	}
 }
 
@@ -454,7 +493,7 @@ pub fn (mut io EngramIo) begin_rows(rows &i64, n int, slots &int) ! {
 		return error('engram batch of ${n} exceeds ${engram_slots} slots')
 	}
 	for k in 0 .. n {
-		span := engram_row_span(unsafe { rows[k] })
+		span := io.row_span(unsafe { rows[k] })
 		slot := io.acquire()!
 		unsafe {
 			slots[k] = slot
@@ -478,7 +517,7 @@ pub fn (mut io EngramIo) begin_rows(rows &i64, n int, slots &int) ! {
 				}
 			}
 			for k in 0 .. n {
-				io.submit_pread(unsafe { slots[k] }, engram_row_span(unsafe { rows[k] }))
+				io.submit_pread(unsafe { slots[k] }, io.row_span(unsafe { rows[k] }))
 			}
 		}
 	}
@@ -522,7 +561,7 @@ pub fn (io &EngramIo) copy_rows(slots &int, n int, dst voidptr, stride int) {
 		slot := unsafe { slots[k] }
 		unsafe {
 			C.memcpy(ptr_off(dst, i64(k) * i64(stride)),
-				ptr_off(io.slot_ptr(slot), i64(io.in_slot[slot])), u32(engram_bpr))
+				ptr_off(io.slot_ptr(slot), i64(io.in_slot[slot])), io.row_bytes)
 		}
 	}
 }
@@ -550,14 +589,27 @@ pub fn (mut io EngramIo) gather_q8_1(slots &int, dst voidptr) {
 		slot := unsafe { slots[k] }
 		rowp := ptr_off(io.slot_ptr(slot), i64(io.in_slot[slot]))
 		for b in 0 .. engram_dim / 32 {
-			blk := ptr_off(rowp, i64(b) * 18)
-			lo := unsafe { *&u8(blk) }
-			hi := unsafe { *&u8(ptr_off(blk, i64(1))) }
-			scale := C.qw4_f16_to_f32(u16(lo) | (u16(hi) << 8))
-			for j in 0 .. 16 {
-				q := unsafe { *&u8(ptr_off(blk, i64(2 + j))) }
-				vals[j] = scale * f32(int(q & 0x0f) - 8)
-				vals[j + 16] = scale * f32(int(q >> 4) - 8)
+			if io.q8_0 {
+				// Q8_0 block: 2 B fp16 d + 32 i8 qs (34 B).
+				blk := ptr_off(rowp, i64(b) * 34)
+				lo := unsafe { *&u8(blk) }
+				hi := unsafe { *&u8(ptr_off(blk, i64(1))) }
+				scale := C.qw4_f16_to_f32(u16(lo) | (u16(hi) << 8))
+				for j in 0 .. 32 {
+					q := unsafe { *&i8(ptr_off(blk, i64(2 + j))) }
+					vals[j] = scale * f32(q)
+				}
+			} else {
+				// Q4_0 block: 2 B fp16 d + 16 B packed nibbles (18 B).
+				blk := ptr_off(rowp, i64(b) * 18)
+				lo := unsafe { *&u8(blk) }
+				hi := unsafe { *&u8(ptr_off(blk, i64(1))) }
+				scale := C.qw4_f16_to_f32(u16(lo) | (u16(hi) << 8))
+				for j in 0 .. 16 {
+					q := unsafe { *&u8(ptr_off(blk, i64(2 + j))) }
+					vals[j] = scale * f32(int(q & 0x0f) - 8)
+					vals[j + 16] = scale * f32(int(q >> 4) - 8)
+				}
 			}
 
 			bi := k * (engram_dim / 32) + b
@@ -877,4 +929,119 @@ pub fn cmd_test_engram(rest []string) {
 		eprintln('ENGRAM SELFTEST FAIL: ${err}')
 		exit(1)
 	}
+}
+
+// Dual-format gate: open a Q8_0 `ngram-Q8_0.gguf`, prove the loader detected the
+// 136 B/row layout, gather one token's 16 rows to Q8_1 exactly, and confirm the
+// O_DIRECT + io_uring path never grows the page cache. `--dump <bin>` writes the
+// 2,560 B Q8_1 packet for byte-level comparison against an independent decoder.
+pub fn cmd_gguf_engram_test(rest []string) {
+	if rest.len < 1 || rest[0] == '' {
+		println('usage: --gguf-engram-test <ngram-Q8_0.gguf> [--dump <out.bin>]')
+		exit(2)
+	}
+	path := rest[0]
+	mut dump_path := ''
+	if rest.len > 2 && rest[1] == '--dump' {
+		dump_path = rest[2]
+	}
+	run_gguf_engram_test(path, dump_path) or {
+		eprintln('GGUF ENGRAM TEST FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_engram_test(path string, dump_path string) ! {
+	println('GGUF ENGRAM TEST')
+	mut io := engram_io_open(path, voidptr(0))!
+	defer {
+		io.close()
+	}
+	fmtname := if io.q8_0 { 'Q8_0' } else { 'Q4_0' }
+	println('  format: ${fmtname} row_bytes=${io.row_bytes} data_start=${io.data_start}')
+	if !io.q8_0 {
+		return error('expected a Q8_0 GGUF engram (per_layer_token_embd.weight), got Q4_0')
+	}
+	if io.row_bytes != u32(engram_dim / 32 * 34) {
+		return error('row_bytes ${io.row_bytes} != ${engram_dim / 32 * 34}')
+	}
+	if io.data_start % u64(32) != 0 {
+		return error('data_start ${io.data_start} not 32-aligned')
+	}
+	if io.backend == .uring {
+		println('  backend: io_uring (${engram_slots * 2} SQ entries)')
+	} else {
+		println('  backend: O_DIRECT pread (io_uring unavailable: errno ${io.uring_errno})')
+	}
+
+	// One token's 16 PLE rows (head 0..15), submitted in a single enter.
+	mut rows := [ngram_heads]i64{}
+	for k in 0 .. ngram_heads {
+		rows[k] = i64(k)
+	}
+	mut slots := [ngram_heads]int{}
+	p := unsafe { &slots[0] }
+	io.begin_rows(unsafe { &rows[0] }, ngram_heads, p)!
+	io.wait_rows(p, ngram_heads)!
+
+	mut q8buf := [engram_q8_1_bytes]u8{}
+	io.gather_q8_1(p, unsafe { voidptr(&q8buf[0]) })
+	q8 := unsafe { &i8(&q8buf[0]) }
+	d8 := unsafe { &f32(ptr_off(voidptr(&q8buf[0]), i64(d_model))) }
+	s8 := unsafe { &f32(ptr_off(voidptr(&q8buf[0]), i64(d_model + 256))) }
+	mut q8_ok := true
+	mut nonzero := 0
+	for b in 0 .. d_model / 32 {
+		mut sum := 0
+		for j in 0 .. 32 {
+			sum += int(unsafe { q8[b * 32 + j] })
+		}
+		dbv := unsafe { d8[b] }
+		sbv := unsafe { s8[b] }
+		if sbv != dbv * f32(sum) || dbv < 0 {
+			q8_ok = false
+		}
+		if dbv != 0 {
+			nonzero++
+		}
+	}
+	if !q8_ok {
+		return error('gather Q8_1 invariant failed (s8 != d8*sum)')
+	}
+	println('  gather: ${d_model / 32} Q8_1 blocks, ${nonzero} nonzero, s8 = d8*sum')
+	if dump_path != '' {
+		qp := unsafe { voidptr(&q8buf[0]) }
+		if C.qw4_write_file(dump_path.str, qp, u64(engram_q8_1_bytes)) != 0 {
+			return error('write ${dump_path} failed')
+		}
+		println('  dump: ${engram_q8_1_bytes} B -> ${dump_path}')
+	}
+
+	// Page-cache / RSS behaviour over 10k lookups (mirrors the G3.1 bound).
+	fsz := C.qw4_lseek_size(io.fd)
+	total_rows := if fsz > io.data_start { (fsz - io.data_start) / u64(io.row_bytes) } else { u64(1) }
+	if total_rows < u64(ngram_heads) {
+		return error('only ${total_rows} rows; need >= ${ngram_heads}')
+	}
+	c0 := meminfo_kb('Cached:')!
+	r0 := rss_kb()!
+	mut checksum := u64(0)
+	for i in 0 .. engram_selftest_lookups {
+		row := (i64(i) * 2654435761) % i64(total_rows)
+		mut buf := [256]u8{}
+		io.read_row(row, unsafe { voidptr(&buf[0]) })!
+		checksum = checksum + u64(buf[0]) + u64(buf[1])
+	}
+	c1 := meminfo_kb('Cached:')!
+	r1 := rss_kb()!
+	cached_delta := c1 - c0
+	rss_delta := r1 - r0
+	println('  ${engram_selftest_lookups} lookups: checksum 0x${checksum:x} cached delta ${f64(cached_delta) / 1024.0:.2f} MiB rss delta ${f64(rss_delta) / 1024.0:.2f} MiB')
+	if cached_delta >= 8192 {
+		return error('Cached grew ${cached_delta} KiB (limit 8192)')
+	}
+	if rss_delta >= 8192 {
+		return error('RSS grew ${rss_delta} KiB (limit 8192)')
+	}
+	println('GGUF ENGRAM TEST PASS')
 }
