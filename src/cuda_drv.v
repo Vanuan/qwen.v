@@ -497,6 +497,10 @@ fn main() {
 		'--gguf-qsa' { cmd_gguf_qsa(args[2..]) }
 		'--gguf-ple' { cmd_gguf_ple(args[2..]) }
 		'--gguf-moe' { cmd_gguf_moe(args[2..]) }
+		'--gguf-logits' { cmd_gguf_logits(args[2..]) }
+		'--gguf-gen' { cmd_gguf_gen(args[2..]) }
+		'--gguf-profile' { cmd_gguf_profile(args[2..]) }
+		'--gguf-serve' { cmd_gguf_serve(args[2..]) }
 		'--gguf-engram-test' { cmd_gguf_engram_test(args[2..]) }
 		'--version' {
 			println('qwen4_gp107 v${qwen4_version} fixed ${f64(fixed_bytes) / 1048576.0:.1f} MiB')

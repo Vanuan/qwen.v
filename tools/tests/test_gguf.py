@@ -794,19 +794,19 @@ def test_gguf_gdn_forward(vbin, tmp_path):
 
 
 def _q8_0_dev(vec):
-    """Dequantize a Q8_0 vector the way quant_kv_q8 packs it."""
-    v = np.asarray(vec, dtype=np.float64)
+    """Dequantize a Q8_0 vector the way quant_kv_q8 packs it (f32 rounding)."""
+    v = np.asarray(vec, dtype=np.float32)
     out = np.zeros_like(v)
     for b in range(v.size // 32):
         blk = v[b * 32:(b + 1) * 32]
-        amax = np.max(np.abs(blk))
+        amax = np.float32(np.max(np.abs(blk)))
         if amax == 0:
             continue
-        d = np.float16(np.float32(amax / 127.0))
-        idr = np.float32(127.0) / np.float32(amax)
-        q = np.clip(np.rint(blk * idr), -127, 127)
+        d = np.float16(np.float32(amax / np.float32(127.0)))
+        idr = np.float32(127.0) / amax
+        q = np.clip(np.rint(blk * idr), -127, 127).astype(np.float32)
         out[b * 32:(b + 1) * 32] = np.float32(d) * q
-    return out
+    return out.astype(np.float64)
 
 
 def _rope_cs(pos, theta, rot):
@@ -1039,6 +1039,7 @@ def _ple_rows(hist, pos, mult, offs, sizes, pad):
 def _mk_q4_rows(rng, nrows, d=0.02):
     raw = bytearray()
     deq = []
+    dr = float(np.float32(np.float16(d)))  # the exact fp16 stored in the file
     for _ in range(nrows):
         nib = rng.integers(0, 16, size=128)
         row = bytearray()
@@ -1048,13 +1049,14 @@ def _mk_q4_rows(rng, nrows, d=0.02):
             for j in range(16):
                 row.append(int(nib[b * 32 + j]) | (int(nib[b * 32 + 16 + j]) << 4))
         raw += row
-        deq.append(np.float64(d) * (nib.astype(np.float64) - 8.0))
+        deq.append(dr * (nib.astype(np.float64) - 8.0))
     return bytes(raw), deq
 
 
 def _mk_q8_rows(rng, nrows, d=0.002):
     raw = bytearray()
     deq = []
+    dr = float(np.float32(np.float16(d)))  # the exact fp16 stored in the file
     for _ in range(nrows):
         q = rng.integers(-127, 128, size=128).astype(np.int8)
         row = bytearray()
@@ -1062,7 +1064,7 @@ def _mk_q8_rows(rng, nrows, d=0.002):
             row += np.float16(d).tobytes()
             row += q[b * 32:(b + 1) * 32].tobytes()
         raw += row
-        deq.append(np.float64(d) * q.astype(np.float64))
+        deq.append(dr * q.astype(np.float64))
     return bytes(raw), deq
 
 
@@ -1342,3 +1344,512 @@ def test_gguf_moe_forward(vbin, tmp_path):
         a = np.fromfile(outs[0] / f"out_{i}.f32", dtype=np.float32)
         b = np.fromfile(outd / f"out_{i}.f32", dtype=np.float32)
         assert np.array_equal(a, b), (i, "repeat differs")
+
+
+# ==================================================== Phase 4a-7 full stack
+
+
+def _write_sparse_gguf(path, tensors, kvs, alignment=32):
+    """tensors: (name, dims, gid, size_bytes, [(rel_off, bytes), ...])."""
+    header = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(tensors))
+    header += struct.pack("<Q", len(kvs))
+    for _k, v in kvs:
+        header += v
+
+    def infos(rels):
+        out = b""
+        for (name, dims, gid, _size, _segs), rel in zip(tensors, rels):
+            out += _gstr(name) + struct.pack("<I", len(dims))
+            for d in dims:
+                out += struct.pack("<Q", d)
+            out += struct.pack("<I", gid) + struct.pack("<Q", rel)
+        return out
+
+    header_len = len(header) + len(infos([0] * len(tensors)))
+    data_start = _align_up(header_len, alignment)
+    rels, cum = [], 0
+    for (_n, _d, _g, size, _s) in tensors:
+        cum = _align_up(cum, alignment)
+        rels.append(cum)
+        cum += size
+    header += infos(rels)
+    end = data_start + cum
+    with open(path, "wb") as f:
+        f.write(header)
+        f.write(b"\x00" * (data_start - len(header)))
+        for (_n, _d, _g, _size, segs), rel in zip(tensors, rels):
+            base = data_start + rel
+            for off, b in segs:
+                f.seek(base + off)
+                f.write(b)
+        f.truncate(end)
+    return data_start
+
+
+def _fold(rng, n, centre=0.0):
+    wf = (1.0 + 0.1 * rng.standard_normal(n) + centre).astype(np.float32)
+    return wf.tobytes(), wf.astype(np.float64)
+
+
+def _fs_model(rng, path, V=16, NTOK=8, kinds=("gdn", "gdn", "qsa")):
+    from test_avx2_moe import _finite_iq, IQ_BB
+    D, DFF, HCN, LR = 2048, 512, 4 * 2048, 256
+    NEX = 256
+    FILLED = 8
+    nlayers = len(kinds)  # e.g. (0 GDN, 1 GDN+PLE, 2 QSA)
+    mult = [1000003, 1000033, 1000037]
+    offs = [h * 16 for h in range(16)]
+    sizes = [16] * 16
+    eos = 5
+
+    tensors, M = [], {"layers": [], "V": V, "ids_meta": (mult, offs, sizes, eos)}
+
+    def norm(name, n, centre=0.0):
+        raw, deq = _fold(rng, n, centre)
+        tensors.append((name, [n], 0, len(raw), [(0, raw)]))
+        return deq
+
+    def q8(name, nin, nout, d=2.0 ** -13):
+        raw, deq = _mk_q8_0_ctrl(rng, nin, nout, d)
+        tensors.append((name, [nin, nout], 8, len(raw), [(0, raw)]))
+        return deq
+
+    def bf(name, nin, nout):
+        raw, deq = _bf16_raw(rng, nin, nout)
+        tensors.append((name, [nin, nout], 30, len(raw), [(0, raw)]))
+        return deq
+
+    def f32(name, vals):
+        raw = vals.astype(np.float32).tobytes()
+        tensors.append((name, [vals.size], 0, len(raw), [(0, raw)]))
+        return vals.astype(np.float64)
+
+    def f32mat(name, W):
+        Wf = np.ascontiguousarray(W, dtype=np.float32)
+        nout, nin = Wf.shape
+        tensors.append((name, [nin, nout], 0, Wf.nbytes, [(0, Wf.tobytes())]))
+        return Wf.astype(np.float64)
+
+    # token embedding
+    er, ed = _bf16_raw(rng, D, NTOK)
+    tensors.append(("token_embd.weight", [D, NTOK], 30, len(er), [(0, er)]))
+    M["emb"] = ed
+
+    # PLE metadata + tensors (layer 1)
+    ple = {"pk": bf("blk.1.ple_key.weight", D, HCN),
+           "pv": bf("blk.1.ple_value.weight", D, D),
+           "pnk": norm("blk.1.ple_norm_key.weight", HCN),
+           "pnq": norm("blk.1.ple_norm_query.weight", HCN),
+           "pnc": norm("blk.1.ple_norm_conv.weight", HCN)}
+    cr, cd = _bf16_raw(rng, 4, HCN)
+    tensors.append(("blk.1.ple_conv1d.weight", [4, HCN], 30, len(cr), [(0, cr)]))
+    ple["conv"] = cd
+    M["ple"] = ple
+
+    for l, kind in enumerate(kinds):
+        hc = {}
+        hc["an"] = norm(f"blk.{l}.hc_attn_norm.weight", HCN)
+        hc["adi"] = q8(f"blk.{l}.hc_attn_down_inject.weight", HCN, LR + 4)
+        hc["au"] = q8(f"blk.{l}.hc_attn_up.weight", LR, HCN)
+        hc["hn"] = norm(f"blk.{l}.hc_ffn_norm.weight", HCN)
+        hc["hdi"] = q8(f"blk.{l}.hc_ffn_down_inject.weight", HCN, LR + 4)
+        hc["hu"] = q8(f"blk.{l}.hc_ffn_up.weight", LR, HCN)
+        # Deterministic routing: all-zero logits make qwen4_router_top8 pick
+        # experts 0..7 (lowest-id tie-break) with equal 1/8 weights, independent
+        # of the activation, so runtime and NumPy reference always agree.
+        ginp = np.zeros((256, D), np.float32)
+        moe = {"ginp": f32mat(f"blk.{l}.ffn_gate_inp.weight", ginp),
+               "gins": f32(f"blk.{l}.ffn_gate_inp_shexp.weight", rng.standard_normal(D) * 0.1),
+               "gsh": q8(f"blk.{l}.ffn_gate_shexp.weight", D, DFF),
+               "ush": q8(f"blk.{l}.ffn_up_shexp.weight", D, DFF),
+               "dsh": q8(f"blk.{l}.ffn_down_shexp.weight", DFF, D)}
+        exps = {}
+        for nm, gid, nbi in (("gate", 16, 8), ("up", 16, 8), ("down", 22, 2)):
+            bb = IQ_BB[gid]
+            rows = DFF if nm != "down" else D
+            per_exp_blocks = rows * nbi
+            gstride = per_exp_blocks * bb
+            segs, raws = [], []
+            for e in range(FILLED):
+                raw = _fs_iq_ctrl(rng, gid, per_exp_blocks)
+                raws.append(raw)
+                segs.append((e * gstride, raw))
+            dims = [D, DFF, NEX] if nm != "down" else [DFF, D, NEX]
+            tensors.append((f"blk.{l}.ffn_{nm}_exps.weight", dims, gid, NEX * gstride, segs))
+            exps[nm] = (raws, gid, nbi)
+        moe["exps"] = exps
+        ly = {"kind": kind, "hc": hc, "moe": moe}
+        if kind == "gdn":
+            g = {}
+            g["qkv"] = q8(f"blk.{l}.attn_qkv_gate.weight", D, 12288)
+            g["ba"] = bf(f"blk.{l}.ssm_beta_alpha.weight", D, 64)
+            A = rng.uniform(3.0, 7.0, 32).astype(np.float32)
+            g["a"] = f32(f"blk.{l}.ssm_a", -A)
+            g["dt"] = f32(f"blk.{l}.ssm_dt.bias", (1.0 + 0.2 * rng.standard_normal(32)).astype(np.float32))
+            cw = (0.3 * rng.standard_normal((8192, 4))).astype(np.float32)
+            tensors.append((f"blk.{l}.ssm_conv1d.weight", [4, 8192], 0, cw.nbytes, [(0, cw.tobytes())]))
+            g["conv"] = cw.astype(np.float64)
+            g["nrm"] = f32(f"blk.{l}.ssm_norm.weight", (1.0 + 0.05 * rng.standard_normal(128)).astype(np.float32))
+            g["sout"] = q8(f"blk.{l}.ssm_out.weight", 4096, D)
+            ly["gdn"] = g
+        else:
+            qs = {}
+            qs["aq"] = q8(f"blk.{l}.attn_q.weight", D, 8192)
+            qs["ak"] = bf(f"blk.{l}.attn_k.weight", D, 512)
+            qs["av"] = bf(f"blk.{l}.attn_v.weight", D, 512)
+            qs["ao"] = q8(f"blk.{l}.attn_output.weight", 4096, D)
+            qs["qn"] = norm(f"blk.{l}.attn_q_norm.weight", 256)
+            qs["kn"] = norm(f"blk.{l}.attn_k_norm.weight", 256)
+            qs["iq"] = bf(f"blk.{l}.indexer.q_proj.weight", D, 512)
+            qs["ik"] = bf(f"blk.{l}.indexer.k_proj.weight", D, 128)
+            qs["iqn"] = norm(f"blk.{l}.indexer.q_norm.weight", 128)
+            qs["ikn"] = norm(f"blk.{l}.indexer.k_norm.weight", 128)
+            ly["qsa"] = qs
+        M["layers"].append(ly)
+
+    M["ohc_norm"] = norm("output_hc_norm.weight", HCN, centre=3.33)
+    M["ohc_down"] = bf("output_hc_down.weight", HCN, LR)
+    M["ohc_up"] = bf("output_hc_up.weight", LR, HCN)
+    oraw = _mk_quant(rng, 14, D, V)
+    tensors.append(("output.weight", [D, V], 14, len(oraw), [(0, oraw)]))
+    from gguf.quants import dequantize
+    M["out_w"] = dequantize(np.frombuffer(oraw, np.uint8).reshape(V, -1),
+                            gguf.GGMLQuantizationType(14)).astype(np.float64)
+    # skipped MTP tensor
+    mraw = _mk_quant(rng, 8, 32, 1)
+    tensors.append(("blk.40.mtp.weight", [32, 1], 8, len(mraw), [(0, mraw)]))
+
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", nlayers + 1)),
+        ("qwen4exp.rope.freq_base", _kv_f32("qwen4exp.rope.freq_base", 1.0e7)),
+        ("tokenizer.ggml.eos_token_id", _kv_u32("tokenizer.ggml.eos_token_id", eos)),
+        ("qwen4exp.ple.layer_multipliers", _kv_i64_array("qwen4exp.ple.layer_multipliers", mult)),
+        ("qwen4exp.ple.head_offsets", _kv_i64_array("qwen4exp.ple.head_offsets", offs)),
+        ("qwen4exp.ple.head_vocab_sizes", _kv_i64_array("qwen4exp.ple.head_vocab_sizes", sizes)),
+    ]
+    _write_sparse_gguf(path, tensors, kvs)
+    return M
+
+
+def _fs_iq_ctrl(rng, qtype, nblocks, d=2.0 ** -13):
+    """IQ blocks with a controlled fp16 `d` (offset 0) so the deep chain stays
+    well conditioned. Only valid for types whose scale is at byte 0 (not IQ1_M)."""
+    from test_avx2_moe import IQ_BB
+
+    bb = IQ_BB[qtype]
+    raw = bytearray(rng.integers(0, 256, nblocks * bb, dtype=np.uint8).tobytes())
+    db = np.float16(d).tobytes()
+    for i in range(nblocks):
+        off = i * bb
+        raw[off] = db[0]
+        raw[off + 1] = db[1]
+    return raw
+
+
+def _fs_exp_deq(exps, nm, e, layer, cache):
+    """Dequantise one routed expert of one projection (cached per layer)."""
+    from test_avx2_moe import IQ_BB
+    from gguf.quants import dequantize
+
+    ck = (layer, nm, e)
+    if ck in cache:
+        return cache[ck]
+    raws, gid, _nbi = exps[nm]
+    arr = dequantize(np.frombuffer(raws[e], np.uint8).reshape(-1, IQ_BB[gid]),
+                     gguf.GGMLQuantizationType(gid)).astype(np.float64)
+    shape = (512, 2048) if nm != "down" else (2048, 512)
+    arr = arr.reshape(shape)
+    cache[ck] = arr
+    return arr
+
+
+def _fs_hc_mix(hcd, kn, kdi, ku, H):
+    """gguf_hc_pre: xn, fused down|inject, silu(down/4), sigmoid up, mean mix."""
+    HCS, D = 4, 2048
+    xn = _grouped_rms(H, hcd[kn], D)
+    q = _q8_1_dev(xn).astype(np.float64)
+    out = hcd[kdi] @ q  # [LR + 4]
+    down, injl = out[:256], out[256:]
+    mid = _silu(down / HCS)
+    qm = _q8_1_dev(mid).astype(np.float64)
+    u = _sigmoid(hcd[ku] @ qm)
+    inj = 2.0 * _sigmoid(injl / HCS)
+    mixed = (u.reshape(HCS, D) * xn.reshape(HCS, D)).mean(0)
+    return inj, mixed
+
+
+def _fs_gdn_step(g, x, st):
+    """One GDN token with the tiled (hv & 15) V-head pairing, state in `st`."""
+    D, HK, HV, HD, K = 2048, 16, 32, 128, 4
+    KEY, VAL = HK * HD, HV * HD
+    CONV = 2 * KEY + VAL
+    eps = 1e-6
+    conv_w = g["conv"]
+    ring, S = st["ring"], st["S"]
+    x = np.asarray(x, np.float64)
+    qkvz = g["qkv"] @ _q8_1_dev(x).astype(np.float64)
+    ba = g["ba"] @ x
+    beta_logit, alpha = ba[:HV], ba[HV:2 * HV]
+    pre, z = qkvz[:CONV], qkvz[CONV:]
+    acc = (conv_w[:, 3] * pre + ring[:, 0] * conv_w[:, 0] + ring[:, 1] * conv_w[:, 1]
+           + ring[:, 2] * conv_w[:, 2])
+    cstep = _silu(acc)
+    st["ring"] = np.stack([ring[:, 1], ring[:, 2], pre], axis=1)
+    q = cstep[:KEY].reshape(HK, HD)
+    k = cstep[KEY:2 * KEY].reshape(HK, HD)
+    v = cstep[2 * KEY:CONV].reshape(HV, HD)
+    q = q / np.sqrt((q * q).sum(1, keepdims=True) + eps) / np.sqrt(HD)
+    k = k / np.sqrt((k * k).sum(1, keepdims=True) + eps)
+    ap = alpha + g["dt"]
+    sp = np.where(ap > 20.0, ap, np.log1p(np.exp(np.minimum(ap, 700.0))))
+    decay = np.exp(g["a"] * sp)
+    beta = _sigmoid(beta_logit)
+    o = np.zeros((HV, HD))
+    for hv in range(HV):
+        hk = hv % HK
+        Sh = decay[hv] * S[hv]
+        vhat = Sh @ k[hk]
+        dv = beta[hv] * (v[hv] - vhat)
+        Sh = Sh + np.outer(dv, k[hk])
+        S[hv] = Sh
+        o[hv] = Sh @ q[hk]
+    st["S"] = S
+    ss = (o * o).sum(1, keepdims=True)
+    sc = 1.0 / np.sqrt(ss / HD + eps)
+    y = o * sc * g["nrm"] * _sigmoid(z.reshape(HV, HD))
+    return g["sout"] @ _q8_1_dev(y.reshape(-1)).astype(np.float64)
+
+
+def _fs_qsa_step(qs, x, pos, st, theta):
+    """One dense QSA token (indexer bypass is the small-context path)."""
+    D, HQ, HKV, HD, IH, IHD, RATIO, ROT = 2048, 16, 2, 256, 4, 128, 4, 64
+    qdim, kvdim = HQ * HD, HKV * HD
+    x = np.asarray(x, np.float64)
+    q8x = _q8_1_dev(x).astype(np.float64)
+    qg = qs["aq"] @ q8x
+    qq = qg.reshape(HQ, 2, HD)[:, 0, :].reshape(-1)
+    gate = qg.reshape(HQ, 2, HD)[:, 1, :].reshape(-1)
+    kt = qs["ak"] @ x
+    vt = qs["av"] @ x
+    ixk = qs["ik"] @ x
+    cos, sin = _rope_cs(pos, theta, ROT)
+    qq = _rope_heads(_rms_heads(qq, qs["qn"], HQ, HD), cos, sin, HQ, HD, ROT)
+    kt = _rope_heads(_rms_heads(kt, qs["kn"], HKV, HD), cos, sin, HKV, HD, ROT)
+    st["kc"][pos] = _q8_0_dev(kt)
+    st["vc"][pos] = _q8_0_dev(vt)
+    st["roll"] = st["roll"] + ixk
+    if pos % RATIO == RATIO - 1:
+        mean = st["roll"] / RATIO
+        mean = mean * (1.0 / np.sqrt((mean * mean).sum() / IHD + 1e-6)) * qs["ikn"]
+        gc, gs = _rope_cs(pos - pos % RATIO, theta, ROT)
+        st["idx"][pos // RATIO] = _rope_heads(mean, gc, gs, 1, IHD, ROT)
+        st["roll"] = np.zeros(IHD)
+    nval = pos + 1
+    hpb = HQ // HKV
+    o = np.zeros((HQ, HD))
+    for h in range(HQ):
+        kv = h // hpb
+        sc = (st["kc"][:nval, kv * HD:(kv + 1) * HD] @ qq[h * HD:(h + 1) * HD]) / np.sqrt(HD)
+        p = np.exp(sc - sc.max())
+        p /= p.sum()
+        o[h] = p @ st["vc"][:nval, kv * HD:(kv + 1) * HD]
+    y = o.reshape(-1) * _sigmoid(gate)
+    return qs["ao"] @ _q8_1_dev(y).astype(np.float64)
+
+
+def _fs_ple_step(pl, H, hist, pos, engram_deq, meta, st):
+    """gguf_ple_submit/inject for one token: 16-row gather -> gate -> dilated conv."""
+    HCS, D = 4, 2048
+    hcsz = HCS * D
+    mult, offs, sizes, pad = meta
+    rows = _ple_rows(hist, pos, mult, offs, sizes, pad)
+    gathered = np.concatenate([engram_deq[r] for r in rows]).astype(np.float64)
+    xple = _q8_1_rt(gathered)
+    key = pl["pk"] @ xple
+    val = pl["pv"] @ xple
+    kn = _grouped_rms_n(key, pl["pnk"], HCS, D)
+    qn = _grouped_rms_n(H, pl["pnq"], HCS, D)
+    gated = np.zeros(hcsz)
+    for s in range(HCS):
+        gg = float(np.dot(kn[s * D:(s + 1) * D], qn[s * D:(s + 1) * D]) / np.sqrt(D))
+        sg = 0.5 if gg == 0 else 1.0 / (1.0 + np.exp(-np.copysign(np.sqrt(max(abs(gg), 1e-6)), gg)))
+        gated[s * D:(s + 1) * D] = sg * val
+    normed = _grouped_rms_n(gated, pl["pnc"], HCS, D)
+    conv = np.zeros(hcsz)
+    cw = pl["conv"]
+    state = st["conv"]
+    for c in range(hcsz):
+        a = cw[c, 0] * state[c, 0] + cw[c, 1] * state[c, 3] + cw[c, 2] * state[c, 6] + cw[c, 3] * normed[c]
+        conv[c] = a / (1.0 + np.exp(-a))
+    st["conv"] = np.concatenate([state[:, 1:], normed[:, None]], axis=1)
+    return H + gated + conv
+
+
+def _fs_moe_step(ly, x, layer, cache):
+    """gguf_moe_step: F32 router -> shared expert (Q8_1) || routed IQ experts."""
+    from test_avx2_moe import _iq_q8_1, _iq_q8_k, _iq_q8k_deq
+    D, DFF = 2048, 512
+    moe = ly["moe"]
+    x = np.asarray(x, np.float64)
+    logits = moe["ginp"] @ x
+    ids = np.argsort(-logits, kind="stable")[:8]
+    mx = logits[ids[0]]
+    p = np.exp(logits[ids] - mx)
+    p = p / p.sum()
+    x32 = x.astype(np.float32)
+    q8x, d8x = _iq_q8_1(x32)
+    xf = (d8x.repeat(32) * q8x.astype(np.float32)).astype(np.float32)
+    sg = moe["gsh"] @ xf
+    su = moe["ush"] @ xf
+    mid = _silu(sg) * su
+    q8m, d8m = _iq_q8_1(mid.astype(np.float32))
+    midf = (d8m.repeat(32) * q8m.astype(np.float32)).astype(np.float32)
+    sdown = moe["dsh"] @ midf
+    g = _sigmoid(moe["gins"] @ x)
+    sdown = sdown * g
+    xa = _iq_q8k_deq(_iq_q8_k(xf))
+    y = np.zeros(D)
+    for e, w in zip(ids, p):
+        if e >= 8:
+            continue
+        gg = _fs_exp_deq(moe["exps"], "gate", e, layer, cache) @ xa
+        uu = _fs_exp_deq(moe["exps"], "up", e, layer, cache) @ xa
+        mid_e = _silu(gg) * uu
+        mide = _iq_q8k_deq(_iq_q8_k(mid_e.astype(np.float32)))
+        y += w * (_fs_exp_deq(moe["exps"], "down", e, layer, cache) @ mide)
+    return sdown + y
+
+
+def _fs_forward(M, toks, engram_deq=None, theta=1.0e7):
+    """Independent NumPy reference for gguf_forward_token over a token list."""
+    D, HCS = 2048, 4
+    meta = M["ids_meta"]
+    pad = meta[3] if meta[3] > 0 else 248044
+    meta = (meta[0], meta[1], meta[2], pad)
+    nt = len(toks)
+    hist = [0] * 8
+    pl_st = {"conv": np.zeros((HCS * D, 9))}
+    CONV = 2 * (16 * 128) + 32 * 128
+    gdn_st = {l: {"S": np.zeros((32, 128, 128)), "ring": np.zeros((CONV, 3))}
+              for l, ly in enumerate(M["layers"]) if ly["kind"] == "gdn"}
+    qsa_st = {l: {"kc": np.zeros((nt, 512)), "vc": np.zeros((nt, 512)),
+                  "idx": np.zeros((nt // 4 + 1, 128)), "roll": np.zeros(128)}
+              for l, ly in enumerate(M["layers"]) if ly["kind"] == "qsa"}
+    cache = {}
+    logits_list = []
+    for pos, tok in enumerate(toks):
+        hist[pos & 7] = tok
+        H = np.tile(M["emb"][tok].astype(np.float64), HCS)
+        for l, ly in enumerate(M["layers"]):
+            if l == 1 and engram_deq is not None:
+                H = _fs_ple_step(M["ple"], H, hist, pos, engram_deq, meta, pl_st)
+            inj, mixed = _fs_hc_mix(ly["hc"], "an", "adi", "au", H)
+            if ly["kind"] == "gdn":
+                y = _fs_gdn_step(ly["gdn"], mixed, gdn_st[l])
+            else:
+                y = _fs_qsa_step(ly["qsa"], mixed, pos, qsa_st[l], theta)
+            H = H + (inj[:, None] * y[None, :]).reshape(-1)
+            inj, mixed = _fs_hc_mix(ly["hc"], "hn", "hdi", "hu", H)
+            y = _fs_moe_step(ly, mixed, l, cache)
+            H = H + (inj[:, None] * y[None, :]).reshape(-1)
+        xn = _grouped_rms(H, M["ohc_norm"], D)
+        down = M["ohc_down"] @ xn
+        mid = _silu(down / HCS)
+        u = _sigmoid(M["ohc_up"] @ mid)
+        fout = (u.reshape(HCS, D) * xn.reshape(HCS, D)).mean(0)
+        logits_list.append(M["out_w"] @ _q8_1_dev(fout).astype(np.float64))
+    return logits_list
+
+
+def test_gguf_full_forward(vbin, tmp_path):
+    """Full 3-layer (2 GDN + 1 QSA) forward over both Engram formats + none.
+
+    Exercises the composed `gguf_forward_token`: BF16 embed -> PLE -> HC pre/post
+    mixers -> GDN (tiled V-heads) / QSA (deinterleave, Q8_0 KV, indexer) -> MoE
+    (F32 router, shared expert, mixed IQ routed) -> final HC -> Q6_K head, with
+    an EOS in the token stream to reset the PLE n-gram segment. Every step's
+    logits must match the independent NumPy reference, and a reset+replay must
+    be bit-identical.
+    """
+    rng = np.random.default_rng(67)
+    D, NTOK, V = 2048, 16, 16
+    toks = [0, 1, 5, 2, 3]
+    model = tmp_path / "fs.gguf"
+    M = _fs_model(rng, model, V=V, NTOK=NTOK)
+
+    NROWS = 256
+    raw4, deq4 = _mk_q4_rows(rng, NROWS)
+    p4 = tmp_path / "engram_q4.bin"
+    p4.write_bytes(raw4 + b"\x00" * 10240)
+    raw8, deq8 = _mk_q8_rows(rng, NROWS)
+    p8 = tmp_path / "engram_q8.gguf"
+    write_gguf_with_data(p8, [("per_layer_token_embd.weight", [128, NROWS], 8,
+                               raw8 + b"\x00" * 10240)],
+                         [("general.architecture", _kv_str("general.architecture", "qwen4exp"))])
+
+    cases = [("Q4_0", p4, np.asarray(deq4)),
+             ("Q8_0", p8, np.asarray(deq8)),
+             ("none", "-", None)]
+
+    for tag, engram, deq in cases:
+        out = tmp_path / f"fs_{tag}"
+        tokstr = ",".join(map(str, toks))
+        r = _run(vbin, "--gguf-logits", str(model), tokstr, str(out), str(engram), "64")
+        txt = r.stdout + r.stderr
+        if r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                  or "cuMemGetInfo" in txt or "O_DIRECT" in txt):
+            pytest.skip(txt.strip().splitlines()[-1] if txt.strip() else "skip")
+        assert r.returncode == 0, txt
+        assert "GGUF LOGITS PASS" in txt, txt
+
+        ref = _fs_forward(M, toks, engram_deq=deq)
+        cs = []
+        for i in range(len(toks)):
+            got = np.fromfile(out / f"logits_{i}.f32", dtype=np.float32)
+            assert got.size == V, (tag, i, got.size)
+            cs.append(_cos(got, ref[i]))
+            # reset+replay must be bit-identical to pass 0
+            got2 = np.fromfile(out / f"logits2_{i}.f32", dtype=np.float32)
+            assert np.array_equal(got, got2), (tag, i, "replay differs")
+        print(f"  full-stack {tag} step cos:", [f"{c:.6f}" for c in cs])
+        assert min(cs) >= 0.9999, (tag, cs)
+
+
+def test_gguf_cli_smoke(vbin, tmp_path):
+    """--gguf-gen is deterministic and --gguf-serve speaks the .q4e protocol."""
+    rng = np.random.default_rng(71)
+    model = tmp_path / "sm.gguf"
+    _fs_model(rng, model, V=16, NTOK=16)
+    toks = "0,1,2"
+
+    def skippable(r):
+        txt = r.stdout + r.stderr
+        return r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt or "O_DIRECT" in txt)
+
+    r1 = _run(vbin, "--gguf-gen", str(model), toks, "4", "-", "64")
+    if skippable(r1):
+        pytest.skip((r1.stdout + r1.stderr).strip().splitlines()[-1])
+    assert r1.returncode == 0, (r1.stdout + r1.stderr)
+    out1 = r1.stdout + r1.stderr
+    assert "GGUF GEN" in out1 and "DONE" in out1, out1
+    ids1 = [ln for ln in out1.splitlines() if ln.startswith("TOK ")]
+    assert len(ids1) == 4, out1
+
+    r2 = _run(vbin, "--gguf-gen", str(model), toks, "4", "-", "64")
+    assert r2.returncode == 0, (r2.stdout + r2.stderr)
+    ids2 = [ln for ln in (r2.stdout + r2.stderr).splitlines() if ln.startswith("TOK ")]
+    assert ids1 == ids2, (ids1, ids2)
+
+    # Serve: RESET then a greedy GEN, then QUIT, fed over stdin.
+    stdin = "RESET\nGEN 2 0 1 0 0\nQUIT\n"
+    r3 = subprocess.run([str(vbin), "--gguf-serve", str(model), "-", "6", "64"],
+                        input=stdin, capture_output=True, text=True, timeout=300)
+    out3 = r3.stdout + r3.stderr
+    if skippable(r3):
+        pytest.skip(out3.strip().splitlines()[-1])
+    assert r3.returncode == 0, out3
+    assert "READY engram=false" in out3, out3
+    assert "OK RESET pos=0" in out3, out3
+    assert out3.count("TOK ") >= 2, out3

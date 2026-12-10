@@ -311,3 +311,39 @@ downloaded.
   are bit-identical, and that repeats are deterministic. (The synthetic model
   uses 8 routed experts so the router's top-8 stays in range; the kernels are
   expert-count agnostic and the real file has 256.)
+
+**4a-7 (full 40-layer composition + CLI/serve) is implemented:**
+- `src/gguf_model.v`: `GgufProf`, `GgufLayer`, `GgufRuntime`, and `forward_token`.
+  `gguf_runtime_open` binds every per-layer tensor (auto-detecting GDN vs QSA by
+  the presence of `attn_qkv_gate`), allocates per-layer GDN state / conv rings and
+  QSA KV+cache slices, and seeds the sampler. `reset` zeroes all 30 GDN states,
+  10 QSA caches, and the PLE token ring/conv state; `forward_token` runs with zero
+  hot-path heap allocations:
+  1. `ple.submit` → BF16 `embed_row_broadcast` into the 4 HC streams.
+  2. Per layer: PLE inject at `l==1`, `hc_pre(attn)` → GDN/QSA → `hc_post`,
+     `hc_pre(ffn)` → MoE → `hc_post`.
+  3. Final HC → `output_norm`/`output_hc_*` → `quant_q8_1` → Q6_K `output.weight`
+     → greedy argmax or temperature sampler; `VmSwap` read from `/proc/self/status`.
+- CLI: `--gguf-logits` (dumps per-step logits twice — pass 0 then reset + replay),
+  `--gguf-gen`, `--gguf-profile` (hc/gdn/qsa/ple/moe_cpu/moe_gpu/head ms/token),
+  and `--gguf-serve` (the same `READY`/`GEN`/`RESET`/`TOK`/`DONE` line protocol as
+  `--serve`, so `tools/chat.py` drives it unchanged).
+- Gate: `test_gguf_full_forward` builds a 3-layer synthetic model (l0 GDN,
+  l1 GDN+PLE, l2 QSA) with fused `hc_*_down_inject`, mixed `IQ2_XXS`/`IQ2_S`
+  routed experts, BF16 `token_embd`, Q6_K `output.weight`, and a skipped
+  `blk.40.*`, then runs 5 autoregressive tokens (with an EOS segment reset) over
+  **both** a Q4_0 `.bin` and a Q8_0 `.gguf` Engram plus the no-Engram path. Every
+  step's logits match the independent NumPy full-stack replay (`cos >= 0.9999`
+  with margin) and the reset+replay is bit-identical. `test_gguf_cli_smoke`
+  checks `--gguf-gen` determinism and the `--gguf-serve` protocol.
+- Two reference-parity findings baked into the synthetic model: (1) the router
+  uses an all-zero `ffn_gate_inp`, so `router_top8` deterministically picks
+  experts 0..7 by its lowest-id tie-break regardless of the activation; (2) the
+  synthetic quant scales are exact powers of two, so the f32 kernel dequant and
+  the NumPy reference agree bit-for-bit (the residual error is only the intrinsic
+  f64-reference vs f32-pipeline rounding through quantization boundaries).
+- Verification on the clean `7808213` worktree: `test_gguf.py` 16/16, `make gate0`
+  157 passed, `make driver` G1.1 clean, `./build/gpu_parity all` PASS, and the
+  `.q4e` `make determinism` bit-identical. No artifacts were deleted or
+  downloaded; `.q4e` decode/prefill and the 24-symbol `libcuda` surface are
+  untouched.

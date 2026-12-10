@@ -591,7 +591,8 @@ fn gguf_gdn_reset(drv &CudaDriver, kt &KernelTable, g &GgufGdn, stream voidptr) 
 // One GDN token: x_ptr[d_model] f32 -> out_ptr[d_model] f32.
 fn gguf_gdn_step(drv &CudaDriver, kt &KernelTable, g &GgufGdn, qkv_gate &GpuTensor,
 	beta_alpha &GpuTensor, ssm_a &GpuTensor, ssm_dt &GpuTensor, ssm_conv &GpuTensor,
-	ssm_norm &GpuTensor, ssm_out &GpuTensor, x_ptr u64, out_ptr u64, stream voidptr) ! {
+	ssm_norm &GpuTensor, ssm_out &GpuTensor, x_ptr u64, out_ptr u64, state u64, ring u64,
+	stream voidptr) ! {
 	key := gdn_hk * gdn_head_dim
 	val := gdn_hv * gdn_head_dim
 	qkv := 2 * key + val
@@ -603,7 +604,7 @@ fn gguf_gdn_step(drv &CudaDriver, kt &KernelTable, g &GgufGdn, qkv_gate &GpuTens
 	gguf_gemv(drv, kt, beta_alpha, x_ptr, 0, 0, 0, g.ba, stream)!
 
 	// depthwise conv + SiLU on [Q|K|V]; the trailing Z is left untouched
-	kt.qwen4_conv_step(drv, 32, 1, 1, 256, 1, 1, 0, stream, g.ring, ssm_conv.d_ptr, g.qkvz,
+	kt.qwen4_conv_step(drv, 32, 1, 1, 256, 1, 1, 0, stream, ring, ssm_conv.d_ptr, g.qkvz,
 		g.conv, qkv, gdn_conv_k)!
 
 	kt.qwen4_gdn_l2norm(drv, u32(gdn_hk), 1, 1, u32(gdn_head_dim), 1, 1, 0, stream, g.conv,
@@ -611,7 +612,7 @@ fn gguf_gdn_step(drv &CudaDriver, kt &KernelTable, g &GgufGdn, qkv_gate &GpuTens
 	// alpha = ba[hv .. 2*hv), beta = ba[0 .. hv)
 	kt.qwen4_gdn_gates(drv, 1, 1, 1, 32, 1, 1, 0, stream, g.ba + u64(gdn_hv) * 4, g.ba,
 		ssm_a.d_ptr, ssm_dt.d_ptr, g.decay, g.beta, gdn_hv)!
-	kt.qwen4_gdn_step_tiled(drv, u32(gdn_hv), 1, 1, 256, 1, 1, 0, stream, g.state, g.conv,
+	kt.qwen4_gdn_step_tiled(drv, u32(gdn_hv), 1, 1, 256, 1, 1, 0, stream, state, g.conv,
 		g.conv + u64(key) * 4, g.conv + u64(2 * key) * 4, g.decay, g.beta, g.qkvz + z_off,
 		ssm_norm.d_ptr, g.o, f32(1e-6))!
 
@@ -739,7 +740,8 @@ fn gguf_qsa_reset(drv &CudaDriver, kt &KernelTable, g &GgufQsa, len int, stream 
 fn gguf_qsa_step(drv &CudaDriver, kt &KernelTable, g &GgufQsa, attn_q &GpuTensor,
 	attn_k &GpuTensor, attn_v &GpuTensor, attn_output &GpuTensor, q_norm &GpuTensor,
 	k_norm &GpuTensor, idx_q_proj &GpuTensor, idx_k_proj &GpuTensor, idx_q_norm &GpuTensor,
-	idx_k_norm &GpuTensor, x_ptr u64, out_ptr u64, pos int, theta f64, stream voidptr) ! {
+	idx_k_norm &GpuTensor, x_ptr u64, out_ptr u64, pos int, theta f64, kv_k u64, kv_v u64,
+	idx_c u64, idx_rl u64, stream voidptr) ! {
 	qdim := qsa_hq * qsa_head_dim
 	kv_dim := qsa_hkv * qsa_head_dim
 
@@ -775,17 +777,17 @@ fn gguf_qsa_step(drv &CudaDriver, kt &KernelTable, g &GgufQsa, attn_q &GpuTensor
 	quant_kv_q8(unsafe { &f32(g.h_kv) }, kv_dim, unsafe { &u8(g.h_kv) })
 	quant_kv_q8(unsafe { &f32(u64(g.h_kv) + 2048) }, kv_dim, unsafe { &u8(u64(g.h_kv) + 1024) })
 	kv_off := u64(pos * qsa_kv_token_bytes)
-	drv.memcpy_htod_async(g.kv_k + kv_off, g.h_kv, u64(qsa_kv_token_bytes), stream)!
-	drv.memcpy_htod_async(g.kv_v + kv_off, unsafe { voidptr(u64(g.h_kv) + 1024) },
+	drv.memcpy_htod_async(kv_k + kv_off, g.h_kv, u64(qsa_kv_token_bytes), stream)!
+	drv.memcpy_htod_async(kv_v + kv_off, unsafe { voidptr(u64(g.h_kv) + 1024) },
 		u64(qsa_kv_token_bytes), stream)!
 
-	kt.qwen4_qsa_indexer_append(drv, 1, 1, 1, 128, 1, 1, 0, stream, g.idx_c, g.idx_rl,
+	kt.qwen4_qsa_indexer_append(drv, 1, 1, 1, 128, 1, 1, 0, stream, idx_c, idx_rl,
 		g.idx_kt, idx_k_norm.d_ptr, g.rope + 64 * 4, g.rope + 96 * 4, f32(1e-6), pos, qsa_rot)!
 
 	n_valid := pos + 1
 	ngroups := n_valid / indexer_ratio
 	bypass := if ngroups <= indexer_budget / indexer_ratio { 1 } else { 0 }
-	kt.qwen4_qsa_index(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.idx_q, g.idx_c, n_valid, bypass,
+	kt.qwen4_qsa_index(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.idx_q, idx_c, n_valid, bypass,
 		g.scores, g.active, g.nact)!
 	mut n_active := ngroups
 	if bypass == 0 {
@@ -796,7 +798,7 @@ fn gguf_qsa_step(drv &CudaDriver, kt &KernelTable, g &GgufQsa, attn_q &GpuTensor
 	tail_from := ngroups * indexer_ratio
 	n_tail := n_valid - tail_from
 
-	kt.qwen4_qsa_attend_q8(drv, 2, 8, 1, 256, 1, 1, 0, stream, g.qbuf, g.kv_k, g.kv_v,
+	kt.qwen4_qsa_attend_q8(drv, 2, 8, 1, 256, 1, 1, 0, stream, g.qbuf, kv_k, kv_v,
 		g.active, n_active, tail_from, n_tail, g.po, g.pm, g.pl)!
 	kt.qwen4_qsa_reduce_gate(drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, stream, g.po, g.pm, g.pl,
 		g.gate, g.o)!
@@ -1231,10 +1233,11 @@ fn gguf_moe_free(drv &CudaDriver, g &GgufMoe) {
 fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, gate_inp &GpuTensor,
 	gate_inp_shexp &GpuTensor, gate_sh &GpuTensor, up_sh &GpuTensor, down_sh &GpuTensor,
 	gp voidptr, gt GgmlType, up voidptr, ut GgmlType, dp voidptr, dt GgmlType, x_ptr u64,
-	out_ptr u64, stream voidptr, dma voidptr) ! {
+	out_ptr u64, stream voidptr, dma voidptr, prof &GgufProf) ! {
 	q8 := g.d_pkt
 	d8 := g.d_pkt + u64(d_model)
 	s8 := g.d_pkt + u64(d_model + 256)
+	t_g0 := if prof.prof_on { C.qw4_now_us() } else { u64(0) }
 
 	// Router: Q8_1 -> packet, F32 logits, top-8 + normalise.
 	kt.qwen4_quant_q8_1(drv, u32(cdiv(d_model / 32, 256)), 1, 1, 256, 1, 1, 0, stream, x_ptr,
@@ -1259,8 +1262,10 @@ fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, gate_inp &GpuTens
 
 	// Routed experts on the 6-thread pool; the packet is already on the host.
 	drv.stream_sync(dma)!
+	t_c0 := if prof.prof_on { C.qw4_now_us() } else { u64(0) }
 	rc := C.avx2_moe_layer_gguf(g.pool, g.h_pkt, gp, i32(gt.id()), up, i32(ut.id()), dp,
 		i32(dt.id()), g.h_y)
+	t_c1 := if prof.prof_on { C.qw4_now_us() } else { u64(0) }
 	if rc != 0 {
 		return error('avx2_moe_layer_gguf rc=${rc}')
 	}
@@ -1269,6 +1274,13 @@ fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, gate_inp &GpuTens
 	drv.stream_wait_event(stream, g.ev1)!
 	kt.qwen4_add_residual(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, g.sdown,
 		g.d_y, out_ptr, d_model)!
+	t_g1 := if prof.prof_on { C.qw4_now_us() } else { u64(0) }
+	if prof.prof_on {
+		unsafe {
+			prof.moe_gpu += (t_c0 - t_g0) + (t_g1 - t_c1)
+			prof.moe_cpu += t_c1 - t_c0
+		}
+	}
 }
 
 // ------------------------------------------------------------------ GDN CLI
@@ -1335,7 +1347,7 @@ fn run_gguf_gdn_cli(path string, toks []int, out_dir string) ! {
 		drv.memcpy_htod_async(gdn.x_in, unsafe { voidptr(u64(h_xs) + u64(step * d_model) * 4) },
 			u64(d_model) * 4, stream)!
 		gguf_gdn_step(&drv, &kt, &gdn, &qkv_gate, &beta_alpha, &ssm_a, &ssm_dt, &ssm_conv,
-			&ssm_norm, &ssm_out, gdn.x_in, gdn.out, stream)!
+			&ssm_norm, &ssm_out, gdn.x_in, gdn.out, gdn.state, gdn.ring, stream)!
 		drv.memcpy_dtoh_async(unsafe { voidptr(u64(hos) + u64(step * d_model) * 4) }, gdn.out,
 			u64(d_model) * 4, stream)!
 	}
@@ -1418,7 +1430,7 @@ fn run_gguf_qsa_cli(path string, toks []int, out_dir string) ! {
 			u64(d_model) * 4, stream)!
 		gguf_qsa_step(&drv, &kt, &qsa, &attn_q, &attn_k, &attn_v, &attn_output, &q_norm,
 			&k_norm, &idx_q_proj, &idx_k_proj, &idx_q_norm, &idx_k_norm, qsa.xdev, qsa.outdev,
-			step, theta, stream)!
+			step, theta, qsa.kv_k, qsa.kv_v, qsa.idx_c, qsa.idx_rl, stream)!
 		drv.memcpy_dtoh_async(unsafe { voidptr(u64(qsa.out_rows) + u64(step * d_model) * 4) },
 			qsa.outdev, u64(d_model) * 4, stream)!
 	}
@@ -1607,6 +1619,7 @@ fn run_gguf_moe_cli(path string, toks []int, out_dir string, threads int) ! {
 	dt := m.routed_gtype('blk.0.ffn_down_exps.weight')
 
 	moe := gguf_moe_alloc(&drv, threads)!
+	moe_prof := GgufProf{}
 	stream := drv.stream_create()!
 	dma := drv.stream_create()!
 
@@ -1620,7 +1633,7 @@ fn run_gguf_moe_cli(path string, toks []int, out_dir string, threads int) ! {
 		drv.memcpy_htod_async(moe.x_in, unsafe { voidptr(u64(h_xs) + u64(step * d_model) * 4) },
 			u64(d_model) * 4, stream)!
 		gguf_moe_step(&drv, &kt, &moe, &gate_inp, &gate_inp_shexp, &gate_sh, &up_sh,
-			&down_sh, gp, gt, up, ut, dp, dt, moe.x_in, moe.out, stream, dma)!
+			&down_sh, gp, gt, up, ut, dp, dt, moe.x_in, moe.out, stream, dma, &moe_prof)!
 		drv.memcpy_dtoh_async(unsafe { voidptr(u64(h_outs) + u64(step * d_model) * 4) },
 			moe.out, u64(d_model) * 4, stream)!
 		// the step drained the packet DtoH; copy it into this step's slot
@@ -1648,4 +1661,706 @@ fn run_gguf_moe_cli(path string, toks []int, out_dir string, threads int) ! {
 	drv.host_free(h_pkts)
 	m.free_host()
 	println('GGUF MOE PASS steps=${toks.len} threads=${threads}')
+}
+
+
+// ============================================================ full runtime
+
+pub struct GgufProf {
+pub mut:
+	prof_on bool
+	ple     u64
+	hc      u64
+	gdn     u64
+	qsa     u64
+	moe_gpu u64
+	moe_cpu u64
+	head    u64
+}
+
+struct GgufLayer {
+mut:
+	is_gdn   bool
+	kind_idx int
+	an   GpuTensor
+	adi  GpuTensor
+	au   GpuTensor
+	hn   GpuTensor
+	hdi  GpuTensor
+	hu   GpuTensor
+	ginp GpuTensor
+	gins GpuTensor
+	gsh  GpuTensor
+	ush  GpuTensor
+	dsh  GpuTensor
+	gp voidptr
+	gt GgmlType
+	up voidptr
+	ut GgmlType
+	dp voidptr
+	dt GgmlType
+	qkv   GpuTensor
+	ba    GpuTensor
+	sa    GpuTensor
+	sdt   GpuTensor
+	sconv GpuTensor
+	snrm  GpuTensor
+	sout  GpuTensor
+	aq  GpuTensor
+	ak  GpuTensor
+	av  GpuTensor
+	ao  GpuTensor
+	qn  GpuTensor
+	kn  GpuTensor
+	iq  GpuTensor
+	ik  GpuTensor
+	iqn GpuTensor
+	ikn GpuTensor
+	pk  GpuTensor
+	pv  GpuTensor
+	pnk GpuTensor
+	pnq GpuTensor
+	pnc GpuTensor
+}
+
+pub struct GgufRuntime {
+pub mut:
+	m        GgufModel
+	drv      CudaDriver
+	kt       KernelTable
+	layers   []GgufLayer
+	n_gdn    int
+	n_qsa    int
+	vsize    int
+	ctx_cap  int
+	theta    f64
+	pos      int
+	stream   voidptr
+	dma      voidptr
+	hc       GgufScratch
+	gdn      GgufGdn
+	qsa      GgufQsa
+	ple      GgufPle
+	moe      GgufMoe
+	y_attn   u64
+	gdn_state u64
+	gdn_ring  u64
+	qsa_kvk   u64
+	qsa_kvv   u64
+	qsa_idx   u64
+	qsa_roll  u64
+	ohc_norm GpuTensor
+	ohc_down GpuTensor
+	ohc_up   GpuTensor
+	out_w    GpuTensor
+	argmax   u64
+	h_argmax voidptr
+	h_logits voidptr
+	rng      [4]u64
+	prof     GgufProf
+}
+
+fn gguf_layer_is_gdn(m &GgufModel, l int) bool {
+	return 'blk.${l}.attn_qkv_gate.weight' in m.by_name
+}
+
+fn gguf_runtime_open(mut drv CudaDriver, kt KernelTable, path string, engram_path string,
+	threads int, ctx_cap int) !GgufRuntime {
+	gf := gguf_open(path)!
+	mut m := gguf_model_open(path, &drv, &kt)!
+	ei := gf.find('token_embd.weight')
+	if ei < 0 {
+		return error('gguf runtime: no token_embd.weight')
+	}
+	m.embed_dim = int(gf.tensors[ei].dims[0])
+
+	mut nl := int(gf.block_count) - 1
+	if nl <= 0 || nl > 40 {
+		nl = 0
+		for l in 0 .. 40 {
+			if gguf_layer_is_gdn(&m, l) || 'blk.${l}.attn_q.weight' in m.by_name {
+				nl = l + 1
+			}
+		}
+	}
+	if nl <= 0 {
+		return error('gguf runtime: no layers found')
+	}
+	theta := if gf.rope_freq_base != 0 { gf.rope_freq_base } else { 10000000.0 }
+
+	mut layers := []GgufLayer{cap: nl}
+	mut n_gdn := 0
+	mut n_qsa := 0
+	for l in 0 .. nl {
+		mut ly := GgufLayer{}
+		ly.an = m.gt('blk.${l}.hc_attn_norm.weight')!
+		ly.adi = m.gt('blk.${l}.hc_attn_down_inject.weight')!
+		ly.au = m.gt('blk.${l}.hc_attn_up.weight')!
+		ly.hn = m.gt('blk.${l}.hc_ffn_norm.weight')!
+		ly.hdi = m.gt('blk.${l}.hc_ffn_down_inject.weight')!
+		ly.hu = m.gt('blk.${l}.hc_ffn_up.weight')!
+		ly.ginp = m.gt('blk.${l}.ffn_gate_inp.weight')!
+		ly.gins = m.gt('blk.${l}.ffn_gate_inp_shexp.weight')!
+		ly.gsh = m.gt('blk.${l}.ffn_gate_shexp.weight')!
+		ly.ush = m.gt('blk.${l}.ffn_up_shexp.weight')!
+		ly.dsh = m.gt('blk.${l}.ffn_down_shexp.weight')!
+		ly.gp = m.routed_ptr('blk.${l}.ffn_gate_exps.weight')!
+		ly.gt = m.routed_gtype('blk.${l}.ffn_gate_exps.weight')
+		ly.up = m.routed_ptr('blk.${l}.ffn_up_exps.weight')!
+		ly.ut = m.routed_gtype('blk.${l}.ffn_up_exps.weight')
+		ly.dp = m.routed_ptr('blk.${l}.ffn_down_exps.weight')!
+		ly.dt = m.routed_gtype('blk.${l}.ffn_down_exps.weight')
+		if l == 1 && 'blk.1.ple_key.weight' in m.by_name {
+			ly.pk = m.gt('blk.1.ple_key.weight')!
+			ly.pv = m.gt('blk.1.ple_value.weight')!
+			ly.pnk = m.gt('blk.1.ple_norm_key.weight')!
+			ly.pnq = m.gt('blk.1.ple_norm_query.weight')!
+			ly.pnc = m.gt('blk.1.ple_norm_conv.weight')!
+		}
+		if gguf_layer_is_gdn(&m, l) {
+			ly.is_gdn = true
+			ly.kind_idx = n_gdn
+			n_gdn++
+			ly.qkv = m.gt('blk.${l}.attn_qkv_gate.weight')!
+			ly.ba = m.gt('blk.${l}.ssm_beta_alpha.weight')!
+			ly.sa = m.gt('blk.${l}.ssm_a')!
+			ly.sdt = m.gt('blk.${l}.ssm_dt.bias')!
+			ly.sconv = m.gt('blk.${l}.ssm_conv1d.weight')!
+			ly.snrm = m.gt('blk.${l}.ssm_norm.weight')!
+			ly.sout = m.gt('blk.${l}.ssm_out.weight')!
+		} else {
+			ly.kind_idx = n_qsa
+			n_qsa++
+			ly.aq = m.gt('blk.${l}.attn_q.weight')!
+			ly.ak = m.gt('blk.${l}.attn_k.weight')!
+			ly.av = m.gt('blk.${l}.attn_v.weight')!
+			ly.ao = m.gt('blk.${l}.attn_output.weight')!
+			ly.qn = m.gt('blk.${l}.attn_q_norm.weight')!
+			ly.kn = m.gt('blk.${l}.attn_k_norm.weight')!
+			ly.iq = m.gt('blk.${l}.indexer.q_proj.weight')!
+			ly.ik = m.gt('blk.${l}.indexer.k_proj.weight')!
+			ly.iqn = m.gt('blk.${l}.indexer.q_norm.weight')!
+			ly.ikn = m.gt('blk.${l}.indexer.k_norm.weight')!
+		}
+		layers << ly
+	}
+
+	vsize := m.gt('output.weight')!.n_out
+	ohc_norm := m.gt('output_hc_norm.weight')!
+	ohc_down := m.gt('output_hc_down.weight')!
+	ohc_up := m.gt('output_hc_up.weight')!
+	out_w := m.gt('output.weight')!
+
+	hc := gguf_scratch_alloc(&drv, vsize)!
+	gdn := gguf_gdn_alloc(&drv)!
+	qsa := gguf_qsa_alloc(&drv, 1)!
+	moe := gguf_moe_alloc(&drv, threads)!
+	mut ple := gguf_ple_alloc(&drv, 1)!
+
+	ple.mult[0] = u64(ple_layer_multipliers[0])
+	ple.mult[1] = u64(ple_layer_multipliers[1])
+	ple.mult[2] = u64(ple_layer_multipliers[2])
+	if gf.ple_layer_multipliers.len >= 3 {
+		ple.mult[0] = u64(gf.ple_layer_multipliers[0])
+		ple.mult[1] = u64(gf.ple_layer_multipliers[1])
+		ple.mult[2] = u64(gf.ple_layer_multipliers[2])
+	}
+	for h in 0 .. ngram_heads {
+		ple.offs[h] = ngram_head_offsets[h]
+		ple.sizes[h] = ngram_head_vocab_sizes[h]
+		if gf.ple_head_offsets.len >= ngram_heads {
+			ple.offs[h] = gf.ple_head_offsets[h]
+		}
+		if gf.ple_head_vocab_sizes.len >= ngram_heads {
+			ple.sizes[h] = gf.ple_head_vocab_sizes[h]
+		}
+	}
+	ple.pad = if gf.eos_token_id > 0 { u32(gf.eos_token_id) } else { engram_pad_token }
+	if 'blk.1.ple_conv1d.weight' in m.by_name {
+		cw := m.gt('blk.1.ple_conv1d.weight')!
+		gguf_ple_conv_w(&drv, &cw, &ple)!
+	}
+	if engram_path != '' && engram_path != '-' && engram_path != 'none' {
+		ple.io = engram_io_open(engram_path, voidptr(0))!
+		ple.has_engram = true
+	}
+
+	cap := if ctx_cap < 1 { 64 } else { ctx_cap }
+	maxg := cap / indexer_ratio + 1
+	state_stride := u64(gdn_hv * gdn_head_dim * gdn_head_dim)
+	conv_dim0 := 2 * gdn_hk * gdn_head_dim + gdn_hv * gdn_head_dim
+	ring_stride := u64(conv_dim0 * (gdn_conv_k - 1))
+	qsa_kv_per := u64(cap) * u64(qsa_kv_token_bytes)
+	ngd := u64(if n_gdn > 0 { n_gdn } else { 1 })
+	nqs := u64(if n_qsa > 0 { n_qsa } else { 1 })
+
+	gdn_state := drv.mem_alloc(ngd * state_stride * 4)!
+	gdn_ring := drv.mem_alloc(ngd * ring_stride * 4)!
+	qsa_kvk := drv.mem_alloc(nqs * qsa_kv_per)!
+	qsa_kvv := drv.mem_alloc(nqs * qsa_kv_per)!
+	qsa_idx := drv.mem_alloc(nqs * u64(maxg * indexer_head_dim) * 4)!
+	qsa_roll := drv.mem_alloc(nqs * u64(indexer_head_dim) * 4)!
+	y_attn := drv.mem_alloc(u64(d_model) * 4)!
+	argmax := drv.mem_alloc(4)!
+	h_argmax := drv.host_alloc(4, 0)!
+	h_logits := drv.host_alloc(u64(vsize) * 4, 0)!
+	stream := drv.stream_create()!
+	dma := drv.stream_create()!
+
+	mut rt := GgufRuntime{
+		m:          m
+		drv:        drv
+		kt:         kt
+		layers:     layers
+		n_gdn:      n_gdn
+		n_qsa:      n_qsa
+		vsize:      vsize
+		ctx_cap:    cap
+		theta:      theta
+		pos:        0
+		stream:     stream
+		dma:        dma
+		hc:         hc
+		gdn:        gdn
+		qsa:        qsa
+		ple:        ple
+		moe:        moe
+		y_attn:     y_attn
+		gdn_state:  gdn_state
+		gdn_ring:   gdn_ring
+		qsa_kvk:    qsa_kvk
+		qsa_kvv:    qsa_kvv
+		qsa_idx:    qsa_idx
+		qsa_roll:   qsa_roll
+		ohc_norm:   ohc_norm
+		ohc_down:   ohc_down
+		ohc_up:     ohc_up
+		out_w:      out_w
+		argmax:     argmax
+		h_argmax:   h_argmax
+		h_logits:   h_logits
+	}
+	for i in 0 .. 4 {
+		rt.rng[i] = C.qw4_seed_word(session_seed, i)
+	}
+	rt.reset()!
+	return rt
+}
+
+fn (mut rt GgufRuntime) reset() ! {
+	drv := rt.drv
+	kt := rt.kt
+	rt.pos = 0
+	ngd := if rt.n_gdn > 0 { rt.n_gdn } else { 1 }
+	nqs := if rt.n_qsa > 0 { rt.n_qsa } else { 1 }
+	state_n := ngd * gdn_hv * gdn_head_dim * gdn_head_dim
+	conv_dim0 := 2 * gdn_hk * gdn_head_dim + gdn_hv * gdn_head_dim
+	ring_n := ngd * conv_dim0 * (gdn_conv_k - 1)
+	kt.qwen4_zero_f32(&drv, u32(cdiv(state_n, 256)), 1, 1, 256, 1, 1, 0, rt.stream,
+		rt.gdn_state, i32(state_n))!
+	kt.qwen4_zero_f32(&drv, u32(cdiv(ring_n, 256)), 1, 1, 256, 1, 1, 0, rt.stream,
+		rt.gdn_ring, i32(ring_n))!
+	kv_f := nqs * rt.ctx_cap * qsa_kv_token_bytes / 4
+	kt.qwen4_zero_f32(&drv, u32(cdiv(kv_f, 256)), 1, 1, 256, 1, 1, 0, rt.stream, rt.qsa_kvk,
+		i32(kv_f))!
+	kt.qwen4_zero_f32(&drv, u32(cdiv(kv_f, 256)), 1, 1, 256, 1, 1, 0, rt.stream, rt.qsa_kvv,
+		i32(kv_f))!
+	maxg := rt.ctx_cap / indexer_ratio + 1
+	idxf := nqs * maxg * indexer_head_dim
+	kt.qwen4_zero_f32(&drv, u32(cdiv(idxf, 256)), 1, 1, 256, 1, 1, 0, rt.stream, rt.qsa_idx,
+		i32(idxf))!
+	rollf := nqs * indexer_head_dim
+	kt.qwen4_zero_f32(&drv, u32(cdiv(rollf, 256)), 1, 1, 256, 1, 1, 0, rt.stream, rt.qsa_roll,
+		i32(rollf))!
+	rt.ple.reset(&drv, &kt, rt.stream)!
+	drv.stream_sync(rt.stream)!
+}
+
+fn (mut rt GgufRuntime) reseed(seed u64) {
+	for i in 0 .. 4 {
+		rt.rng[i] = C.qw4_seed_word(seed, i)
+	}
+}
+
+fn (mut rt GgufRuntime) sample(temp f32) u32 {
+	lg := unsafe { &f32(rt.h_logits) }
+	mut mx := f32(-1.0e30)
+	for i in 0 .. rt.vsize {
+		v := unsafe { lg[i] }
+		if v > mx {
+			mx = v
+		}
+	}
+	inv := f32(1.0) / temp
+	mut sum := f64(0)
+	for i in 0 .. rt.vsize {
+		sum += f64(math.exp(f64((unsafe { lg[i] } - mx) * inv)))
+	}
+	u := f64(C.qw4_xoshiro_next(&rt.rng[0]) >> 11) * (1.0 / 9007199254740992.0) * sum
+	mut acc := f64(0)
+	for i in 0 .. rt.vsize {
+		acc += f64(math.exp(f64((unsafe { lg[i] } - mx) * inv)))
+		if acc >= u {
+			return u32(i)
+		}
+	}
+	return u32(rt.vsize - 1)
+}
+
+// Zero-alloc per-token forward. Returns the sampled token id.
+fn (mut rt GgufRuntime) forward_token(tok u32, temp f32) !u32 {
+	if rt.pos >= rt.ctx_cap {
+		return error('context limit reached (${rt.ctx_cap})')
+	}
+	drv := rt.drv
+	kt := rt.kt
+	stream := rt.stream
+	dma := rt.dma
+	hcsz := u64(hc_streams * d_model)
+
+	rt.ple.submit(tok, rt.pos)!
+	rt.m.embed_row_broadcast(int(tok), unsafe { &f32(rt.hc.h_emb) }, hc_streams)
+	drv.memcpy_htod_async(rt.hc.h, rt.hc.h_emb, hcsz * 4, stream)!
+
+	state_stride := u64(gdn_hv * gdn_head_dim * gdn_head_dim) * 4
+	conv_dim0 := 2 * gdn_hk * gdn_head_dim + gdn_hv * gdn_head_dim
+	ring_stride := u64(conv_dim0 * (gdn_conv_k - 1)) * 4
+	kvper := u64(rt.ctx_cap) * u64(qsa_kv_token_bytes)
+	maxg := rt.ctx_cap / indexer_ratio + 1
+
+	for l in 0 .. rt.layers.len {
+		ly := rt.layers[l]
+		if l == 1 && rt.ple.has_engram {
+			tp := C.qw4_now_us()
+			rt.ple.inject(&drv, &kt, &ly.pk, &ly.pv, &ly.pnk, &ly.pnq, &ly.pnc, rt.hc.h,
+				stream)!
+			if rt.prof.prof_on {
+				drv.stream_sync(stream)!
+				rt.prof.ple += C.qw4_now_us() - tp
+			}
+		}
+		// attention block
+		th := C.qw4_now_us()
+		gguf_hc_pre(&drv, &kt, &rt.hc, &ly.an, &ly.adi, &ly.au, rt.hc.h, stream)!
+		if rt.prof.prof_on {
+			drv.stream_sync(stream)!
+			rt.prof.hc += C.qw4_now_us() - th
+		}
+		ta := C.qw4_now_us()
+		if ly.is_gdn {
+			state := rt.gdn_state + u64(ly.kind_idx) * state_stride
+			ring := rt.gdn_ring + u64(ly.kind_idx) * ring_stride
+			gguf_gdn_step(&drv, &kt, &rt.gdn, &ly.qkv, &ly.ba, &ly.sa, &ly.sdt, &ly.sconv,
+				&ly.snrm, &ly.sout, rt.hc.mixed, rt.y_attn, state, ring, stream)!
+		} else {
+			kvk := rt.qsa_kvk + u64(ly.kind_idx) * kvper
+			kvv := rt.qsa_kvv + u64(ly.kind_idx) * kvper
+			idxc := rt.qsa_idx + u64(ly.kind_idx) * u64(maxg * indexer_head_dim) * 4
+			idxrl := rt.qsa_roll + u64(ly.kind_idx) * u64(indexer_head_dim) * 4
+			gguf_qsa_step(&drv, &kt, &rt.qsa, &ly.aq, &ly.ak, &ly.av, &ly.ao, &ly.qn, &ly.kn,
+				&ly.iq, &ly.ik, &ly.iqn, &ly.ikn, rt.hc.mixed, rt.y_attn, rt.pos, rt.theta, kvk,
+				kvv, idxc, idxrl, stream)!
+		}
+		if rt.prof.prof_on {
+			drv.stream_sync(stream)!
+			if ly.is_gdn {
+				rt.prof.gdn += C.qw4_now_us() - ta
+			} else {
+				rt.prof.qsa += C.qw4_now_us() - ta
+			}
+		}
+		th2 := C.qw4_now_us()
+		gguf_hc_post(&drv, &kt, &rt.hc, rt.hc.h, rt.y_attn, stream)!
+		if rt.prof.prof_on {
+			drv.stream_sync(stream)!
+			rt.prof.hc += C.qw4_now_us() - th2
+		}
+		// mlp block
+		th3 := C.qw4_now_us()
+		gguf_hc_pre(&drv, &kt, &rt.hc, &ly.hn, &ly.hdi, &ly.hu, rt.hc.h, stream)!
+		if rt.prof.prof_on {
+			drv.stream_sync(stream)!
+			rt.prof.hc += C.qw4_now_us() - th3
+		}
+		gguf_moe_step(&drv, &kt, &rt.moe, &ly.ginp, &ly.gins, &ly.gsh, &ly.ush, &ly.dsh, ly.gp,
+			ly.gt, ly.up, ly.ut, ly.dp, ly.dt, rt.hc.mixed, rt.moe.out, stream, dma, &rt.prof)!
+		th4 := C.qw4_now_us()
+		gguf_hc_post(&drv, &kt, &rt.hc, rt.hc.h, rt.moe.out, stream)!
+		if rt.prof.prof_on {
+			drv.stream_sync(stream)!
+			rt.prof.hc += C.qw4_now_us() - th4
+		}
+	}
+
+	thead := C.qw4_now_us()
+	gguf_hc_final(&drv, &kt, &rt.hc, &rt.ohc_norm, &rt.ohc_down, &rt.ohc_up, rt.hc.h,
+		stream)!
+	gguf_head(&drv, &kt, &rt.hc, &rt.out_w, stream)!
+	if rt.prof.prof_on {
+		drv.stream_sync(stream)!
+		rt.prof.head += C.qw4_now_us() - thead
+	}
+
+	rt.pos++
+	if temp <= f32(0) {
+		kt.qwen4_argmax_f32(&drv, 1, 1, 1, 256, 1, 1, 0, stream, rt.hc.logits, rt.argmax,
+			rt.vsize)!
+		drv.memcpy_dtoh_async(rt.h_argmax, rt.argmax, 4, stream)!
+		drv.stream_sync(stream)!
+		return u32(unsafe { *&i32(rt.h_argmax) })
+	}
+	drv.memcpy_dtoh_async(rt.h_logits, rt.hc.logits, u64(rt.vsize) * 4, stream)!
+	drv.stream_sync(stream)!
+	return rt.sample(temp)
+}
+
+fn (mut rt GgufRuntime) profile_report(n int) {
+	nf := if n > 0 { f64(n) } else { 1.0 }
+	println('  hc=${f64(rt.prof.hc) / 1e3 / nf:.2f} gdn=${f64(rt.prof.gdn) / 1e3 / nf:.2f} qsa=${f64(rt.prof.qsa) / 1e3 / nf:.2f} ple=${f64(rt.prof.ple) / 1e3 / nf:.2f} moe_cpu=${f64(rt.prof.moe_cpu) / 1e3 / nf:.2f} moe_gpu=${f64(rt.prof.moe_gpu) / 1e3 / nf:.2f} head=${f64(rt.prof.head) / 1e3 / nf:.2f} ms/token')
+}
+
+fn gguf_vmswap_kb() int {
+	txt := os.read_file('/proc/self/status') or { return -1 }
+	for line in txt.split_into_lines() {
+		if line.starts_with('VmSwap:') {
+			parts := line.fields()
+			if parts.len >= 2 {
+				return parts[1].int()
+			}
+		}
+	}
+	return -1
+}
+
+fn gguf_parse_ids(s string) []int {
+	mut ids := []int{}
+	for p in s.split(',') {
+		if p != '' {
+			ids << p.int()
+		}
+	}
+	return ids
+}
+
+// ------------------------------------------------------------------ logits CLI
+
+pub fn cmd_gguf_logits(rest []string) {
+	if rest.len < 3 {
+		println('usage: --gguf-logits <model.gguf> <id,id,...> <out_dir> [engram| -] [ctx]')
+		exit(2)
+	}
+	engram := if rest.len > 3 { rest[3] } else { '-' }
+	ctx := if rest.len > 4 { rest[4].int() } else { 64 }
+	run_gguf_logits(rest[0], gguf_parse_ids(rest[1]), rest[2], engram, ctx) or {
+		eprintln('GGUF LOGITS FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx int) ! {
+	if ids.len == 0 {
+		return error('gguf-logits: empty ids')
+	}
+	println('GGUF LOGITS')
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx)!
+	stream := rt.stream
+	vsize := rt.vsize
+	h := drv.host_alloc(u64(vsize) * 4, 0)!
+
+	os.mkdir_all(out_dir) or { return error('mkdir ${out_dir}: ${err}') }
+	for pass in 0 .. 2 {
+		if pass == 1 {
+			rt.reset()!
+		}
+		for step, tok in ids {
+			tk := u32(tok)
+			rt.forward_token(tk, f32(0))!
+			drv.memcpy_dtoh_async(h, rt.hc.logits, u64(vsize) * 4, stream)!
+			drv.stream_sync(stream)!
+			tag := if pass == 0 { 'logits' } else { 'logits2' }
+			_ = C.qw4_write_file('${out_dir}/${tag}_${step}.f32'.str, h, u64(vsize) * 4)
+		}
+	}
+	drv.host_free(h)
+	println('GGUF LOGITS PASS steps=${ids.len} vsize=${vsize}')
+}
+
+// ------------------------------------------------------------------ gen CLI
+
+pub fn cmd_gguf_gen(rest []string) {
+	if rest.len < 3 {
+		println('usage: --gguf-gen <model.gguf> <id,id,...> <n> [engram| -] [ctx]')
+		exit(2)
+	}
+	engram := if rest.len > 3 { rest[3] } else { '-' }
+	ctx := if rest.len > 4 { rest[4].int() } else { 64 }
+	run_gguf_gen(rest[0], gguf_parse_ids(rest[1]), rest[2].int(), engram, ctx) or {
+		eprintln('GGUF GEN FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int) ! {
+	println('GGUF GEN')
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx)!
+	mut last := u32(0)
+	for id in ids {
+		last = rt.forward_token(u32(id), f32(0))!
+	}
+	mut t0 := C.qw4_now_us()
+	mut emitted := 0
+	for _ in 0 .. n {
+		last = rt.forward_token(last, f32(0))!
+		println('TOK ${last}')
+		C.qw4_flush_stdout()
+		emitted++
+	}
+	dt := f64(C.qw4_now_us() - t0) / 1e6
+	tps := f64(emitted) / if dt > 0 { dt } else { 1.0 }
+	println('STAT tokens=${emitted} dt=${dt:.3f} tok_per_s=${tps:.2f}')
+	println('DONE emitted=${emitted} pos=${rt.pos} stop=0 wall_s=${dt:.3f} vmswap_kb=${gguf_vmswap_kb()}')
+}
+
+pub fn cmd_gguf_profile(rest []string) {
+	if rest.len < 3 {
+		println('usage: --gguf-profile <model.gguf> <id,id,...> <n> [engram| -] [ctx]')
+		exit(2)
+	}
+	engram := if rest.len > 3 { rest[3] } else { '-' }
+	ctx := if rest.len > 4 { rest[4].int() } else { 64 }
+	run_gguf_profile(rest[0], gguf_parse_ids(rest[1]), rest[2].int(), engram, ctx) or {
+		eprintln('GGUF PROFILE FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int) ! {
+	println('GGUF PROFILE')
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx)!
+	mut last := u32(0)
+	for id in ids {
+		last = rt.forward_token(u32(id), f32(0))!
+	}
+	rt.prof.prof_on = true
+	mut t0 := C.qw4_now_us()
+	for _ in 0 .. n {
+		last = rt.forward_token(last, f32(0))!
+		println('TOK ${last}')
+	}
+	dt := f64(C.qw4_now_us() - t0) / 1e6
+	println('STAT tokens=${n} dt=${dt:.3f} tok_per_s=${f64(n) / if dt > 0 { dt } else { 1.0 }:.2f}')
+	rt.profile_report(n)
+	println('DONE pos=${rt.pos}')
+}
+
+// ------------------------------------------------------------------ serve CLI
+
+pub fn cmd_gguf_serve(rest []string) {
+	model := if rest.len > 0 && rest[0] != '' { rest[0] } else { 'qwen4.gguf' }
+	engram := if rest.len > 1 { rest[1] } else { '-' }
+	threads := if rest.len > 2 { rest[2].int() } else { 6 }
+	ctx := if rest.len > 3 { rest[3].int() } else { 4096 }
+	mut drv := cuda_driver_open() or {
+		println('CUDA init failed: ${err}')
+		exit(1)
+	}
+	drv.load_module() or {
+		println('module load failed: ${err}')
+		exit(1)
+	}
+	mut kt := KernelTable{}
+	kt.resolve(&drv) or {
+		println('kernel resolve failed: ${err}')
+		exit(1)
+	}
+	mut rt := gguf_runtime_open(mut drv, kt, model, engram, threads, ctx) or {
+		println('runtime init failed: ${err}')
+		exit(1)
+	}
+	println('READY engram=${rt.ple.has_engram} layers=${rt.layers.len} gdn=${rt.n_gdn} qsa=${rt.n_qsa}')
+	C.qw4_flush_stdout()
+	for {
+		line := os.get_line()
+		if line == '' {
+			break
+		}
+		mut f := []string{}
+		for p in line.trim_space().split(' ') {
+			if p != '' {
+				f << p
+			}
+		}
+		if f.len == 0 {
+			continue
+		}
+		match f[0].to_upper() {
+			'QUIT', 'EXIT' {
+				break
+			}
+			'RESET' {
+				rt.reset() or {
+					println('ERR reset: ${err}')
+					continue
+				}
+				println('OK RESET pos=0')
+			}
+			'GEN' {
+				if f.len < 5 {
+					println('ERR GEN needs: GEN <n> <temp> <seed> <stop> <id...>')
+					continue
+				}
+				mut ids := []u32{}
+				for i in 5 .. f.len {
+					for part in f[i].split(',') {
+						if part != '' {
+							ids << u32(part.int())
+						}
+					}
+				}
+				n := f[1].int()
+				temp := f[2].f32()
+				if f[3].u64() != 0 {
+					rt.reseed(f[3].u64())
+				}
+				stop := f[4].int() != 0
+				mut last := u32(0)
+				for id in ids {
+					last = rt.forward_token(id, f32(0)) or {
+						println('ERR gen: ${err}')
+						break
+					}
+				}
+				mut emitted := 0
+				for _ in 0 .. n {
+					last = rt.forward_token(last, temp) or {
+						println('ERR gen: ${err}')
+						break
+					}
+					if stop && (last == gen_eos_token || last == gen_im_end_token) {
+						println('DONE emitted=${emitted} pos=${rt.pos} stop=${last} wall_s=0')
+						break
+					}
+					println('TOK ${last}')
+					C.qw4_flush_stdout()
+					emitted++
+				}
+			}
+			else {
+				println('ERR unknown command: ${f[0]}')
+			}
+		}
+		C.qw4_flush_stdout()
+	}
 }
