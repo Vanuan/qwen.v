@@ -6,9 +6,55 @@ every silent-divergence point against the real tensor table
 forward-pass code is written. `.q4e` paths and the 24-symbol libcuda surface are
 untouched; no artifacts are deleted or downloaded.
 
-## 1. RMSNorm `+1.0` folding
+## 1. RMSNorm `+1.0` folding — EMPIRICALLY PROBED (HTTP Range, real GGUF floats)
 
-Two norm classes exist and they diverge:
+Probed via `data_start=11,006,752` + `shard1.json.tensors` offsets (tiny Range
+GETs). The GGUF floats do **not** always match `qwen4_modeling.py` — the
+converter pre-transforms values.
+
+| tensor | min | mean | max | evidence | use |
+|---|---|---|---|---|---|
+| `blk.0.ssm_a` | −237.2 | −26.4 | −0.005 | **all < 0** | already **`-exp(A_log)`** |
+| `blk.0.hc_attn_norm` | **−0.59** | 0.91 | 2.32 | has negatives | **raw w → (1+w)** |
+| `blk.0.hc_ffn_norm` | **−0.26** | 0.28 | 0.71 | has negatives | **raw w → (1+w)** |
+| `blk.0.ssm_norm` | 0.86 | 0.95 | 1.04 | init-1 gated | **raw w (no +1)** |
+| `blk.3.attn_q_norm` | **+0.85** | 1.30 | 1.73 | min>0, ≈1 | **+1 FOLDED → w** |
+| `blk.3.attn_k_norm` | **+0.18** | 1.29 | 3.02 | min>0, ≈1 | **+1 FOLDED → w** |
+| `blk.3.indexer.q_norm` | **+0.28** | 1.14 | 1.46 | min>0, ≈1 | **+1 FOLDED → w** |
+| `blk.3.indexer.k_norm` | **+0.04** | 1.12 | 1.53 | min>0, ≈1 | **+1 FOLDED → w** |
+| `blk.1.ple_norm_key` | **+0.97** | 1.06 | 2.09 | min>0, ≈1 | **+1 FOLDED → w** |
+| `blk.1.ple_norm_query` | **+0.97** | 1.06 | 2.09 | min>0, ≈1 | **+1 FOLDED → w** |
+| `output_hc_norm` | +1.83 | 4.33 | 6.28 | all large positive | **UNRESOLVED** |
+| `blk.0.ssm_conv1d` | −0.069 | 0.003 | 0.144 | [conv_dim][k] | k4 depthwise, no bias |
+
+**Conclusion (changed from the pre-probe draft):** the converter **folds `+1.0`
+into the standard transformer norms** (`attn_{q,k}_norm`, `indexer.{q,k}_norm`,
+`ple_*_norm`) but leaves the **HyperConnection norms raw** (`hc_*_norm` →
+`1+w`), keeps `ssm_norm` raw-gated (w, init 1), and pre-computes
+`ssm_a = -exp(A_log)`. This is exactly the silent divergence the probe was for.
+
+`output_hc_norm` (mean 4.33, min 1.83) does not fit either pattern cleanly and
+**must be confirmed against llama.cpp's Qwen4 converter (or a HF-vs-GGUF
+statistic) before 4a-2 codes the final HC mixer.** Naively choosing `w` vs
+`1+w` here silently corrupts the lm_head input on every token.
+
+Note: there is **no separate `output_norm`** — the final pre-head norm is
+`output_hc_norm` inside the final HC mixer; `output.weight` (Q6_K) follows
+directly.
+
+## 1b. GDN (corrected)
+
+- **`ssm_a` is stored as `-exp(A_log)` (verified all-negative).** The kernel must
+  compute `g = ssm_a * softplus(a + dt_bias)` — i.e. use `ssm_a` directly and
+  **not** apply `-exp` again. (The `.q4e` path stores raw `A_log`; only the GGUF
+  path skips the exp.)
+- `ssm_dt.bias` is `dt_bias` added to `a` inside softplus (init 1).
+- `ssm_conv1d [conv_dim=8192][k=4]` depthwise, **no bias**, + SiLU, applied to
+  `[Q|K|V]` only; `attn_qkv_gate = [Q(2048)|K(2048)|V(4096)|Z(4096)]` (Z trailing,
+  not convolved). `beta = sigmoid(b)`.
+- Output `RMSNormGated`: `w * rms(o) * silu(z)` (raw w, no +1).
+
+## 1c. (superseded draft below — kept for context)
 
 | tensor(s) | class | forward | apply |
 |---|---|---|---|
