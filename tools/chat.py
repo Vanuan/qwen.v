@@ -160,17 +160,27 @@ def build_prompt(tok, prompt: str, template: str | None, *, raw: bool,
 def generate(engine: str, core: str, tok, prompt: str, n: int,
              theta: float | None = None, *, template: str | None = None,
              raw: bool = False, enable_thinking: bool | None = None,
-             stop: bool = True) -> tuple[str, list[int]]:
+             stop: bool = True, gguf: bool = False, engram: str | None = None,
+             ctx: int = 4096) -> tuple[str, list[int]]:
     text = build_prompt(tok, prompt, template, raw=raw, enable_thinking=enable_thinking)
     ids = tok.encode(text).ids
     if not ids:
         return "", []
-    cmd = [engine, "--gen", core, ",".join(map(str, ids)), str(n), "0",
-           str(theta or 0), "1" if stop else "0"]
+    if gguf:
+        # --gguf-gen <model.gguf> <id,...> <n> [engram| -] [ctx]; greedy.
+        cmd = [engine, "--gguf-gen", core, ",".join(map(str, ids)), str(n),
+               engram or "-", str(ctx)]
+    else:
+        cmd = [engine, "--gen", core, ",".join(map(str, ids)), str(n), "0",
+               str(theta or 0), "1" if stop else "0"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(r.stderr.strip() or r.stdout.strip())
-    toks = parse_tokens(r.stdout)
+    if gguf:
+        # --gguf-gen prints one `TOK <id>` line per generated token.
+        toks = [int(ln[4:]) for ln in r.stdout.splitlines() if ln.startswith("TOK ")]
+    else:
+        toks = parse_tokens(r.stdout)
     for i, t in enumerate(toks):
         if t in EOS_IDS:
             toks = toks[:i]
@@ -190,7 +200,8 @@ class ServeSession:
 
     def __init__(self, engine: str, core: str, tok, template: str | None, n: int,
                  *, raw: bool = False, enable_thinking: bool | None = None,
-                 stop: bool = True, threads: int | None = None):
+                 stop: bool = True, threads: int | None = None,
+                 gguf: bool = False, engram: str | None = None, ctx: int = 4096):
         self.tok = tok
         self.template = template
         self.n = n
@@ -199,9 +210,13 @@ class ServeSession:
         self.stop = stop
         self.messages: list[dict] = []
         self.first = True
-        cmd = [engine, "--serve", core]
-        if threads:
-            cmd.append(str(threads))
+        if gguf:
+            cmd = [engine, "--gguf-serve", core, engram or "-",
+                   str(threads or 6), str(ctx)]
+        else:
+            cmd = [engine, "--serve", core]
+            if threads:
+                cmd.append(str(threads))
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, bufsize=1)
         self._wait_ready()
@@ -294,7 +309,8 @@ def emit_turn(reasoning: str, answer: str, show_think: bool, n: int) -> None:
 def run_interactive(a, tok, template) -> int:
     session = ServeSession(a.engine, a.core, tok, template, a.n, raw=a.raw,
                            enable_thinking=False if a.no_think else None,
-                           stop=not a.no_stop, threads=a.threads)
+                           stop=not a.no_stop, threads=a.threads,
+                           gguf=a.gguf, engram=a.engram, ctx=a.ctx)
     prompts = [a.prompt] if a.prompt is not None else None
     try:
         if prompts is None:
@@ -339,6 +355,12 @@ def main() -> int:
                     help="keep one --serve process; /reset and /quit on stdin")
     ap.add_argument("--threads", type=int, default=None,
                     help="with --interactive: AVX2 expert threads (default 6)")
+    ap.add_argument("--gguf", action="store_true",
+                    help="drive the GGUF engine (--gguf-gen / --gguf-serve) instead of .q4e")
+    ap.add_argument("--engram", default=None,
+                    help="engram/Layer-1 PLE file for --gguf (Q4_0 .bin or Q8_0 .gguf)")
+    ap.add_argument("--ctx", type=int, default=4096,
+                    help="with --gguf: context capacity")
     a = ap.parse_args()
 
     tok = load_tokenizer(a.tokenizer)
@@ -356,7 +378,8 @@ def main() -> int:
         if not p.strip():
             continue
         text, _ = generate(a.engine, a.core, tok, p, a.n, a.theta, template=template,
-                           raw=a.raw, enable_thinking=thinking, stop=not a.no_stop)
+                           raw=a.raw, enable_thinking=thinking, stop=not a.no_stop,
+                           gguf=a.gguf, engram=a.engram, ctx=a.ctx)
         reasoning, answer = split_think(text)
         emit_turn(reasoning, answer, a.show_think, a.n)
     return 0

@@ -2343,6 +2343,7 @@ pub fn cmd_gguf_serve(rest []string) {
 					}
 				}
 				mut emitted := 0
+				mut stopped := false
 				for _ in 0 .. n {
 					last = rt.forward_token(last, temp) or {
 						println('ERR gen: ${err}')
@@ -2350,11 +2351,15 @@ pub fn cmd_gguf_serve(rest []string) {
 					}
 					if stop && (last == gen_eos_token || last == gen_im_end_token) {
 						println('DONE emitted=${emitted} pos=${rt.pos} stop=${last} wall_s=0')
+						stopped = true
 						break
 					}
 					println('TOK ${last}')
 					C.qw4_flush_stdout()
 					emitted++
+				}
+				if !stopped {
+					println('DONE emitted=${emitted} pos=${rt.pos} stop=0 wall_s=0')
 				}
 			}
 			else {
