@@ -151,13 +151,21 @@ From `Qwen4MoeTextGatedDeltaNet.forward`:
 
 - `attn_q [2048,8192]` fused per-head `[h0_q(256), h0_gate(256), …]` →
   `qwen4_qsa_deinterleave_qg` → contiguous `q[4096]` + `gate[4096]`.
-  `attn_k/v [2048,512]`, `attn_output [4096,2048]`, `attn_{q,k}_norm [256]`.
-- Indexer tensor names in GGUF are the **split** form (the checkpoint's
-  `index_qk_proj` is converted): `indexer.q_proj [2048,512]`,
-  `indexer.k_proj [2048,128]`, `indexer.q_norm [128]`, `indexer.k_norm [128]`
-  (all `(1+w)`). Compression = mean-pool → `k_norm` → grouped RoPE; scores
-  `relu().sum / sqrt(128)`; top-`budget=2048` groups — already in
-  `qwen4_qsa_index`/`indexer_append`.
+  `attn_k/v [2048,512]` (BF16, 2 KV heads × 256), `attn_output [4096,2048]`
+  (IQ4_XS/Q4_K/Q5_K/Q6_K per layer), `attn_{q,k}_norm [256]` (folded).
+- Indexer tensors in GGUF are the **split** form: `indexer.q_proj [2048,512]`
+  (4 heads × 128), `indexer.k_proj [2048,128]`, `indexer.q_norm [128]`,
+  `indexer.k_norm [128]` (both folded). **There is no `indexer.w` tensor** —
+  `build_qsa_sel` uses the constant head weight `1/sqrt(128)`, which
+  `qwen4_qsa_index` already folds in (`tot * rsqrtf(128)`).
+- **RoPE** is HF rotate_half over the first **64** dims of every head, including
+  the 128-dim indexer heads (rot = 0.25·256 = 64). `theta` comes from
+  `qwen4exp.rope.freq_base`. The `.q4e` `qwen4_head_norm_rope_f32` / indexer
+  kernels reproduce this verbatim, so no weight permutation is needed.
+- Compression = mean-pool → `k_norm` → grouped RoPE at the group start; scores
+  `sum_h relu(q_h·k_g) / sqrt(128)`; top-`budget=2048` groups — already in
+  `qwen4_qsa_index`/`indexer_append`. Below the budget all groups are active and
+  the ≤3 incomplete trailing tokens are attended as a tail.
 - Router: GGUF `ffn_gate_inp [2048,256]` is **F32**. `gguf_gemv_f32` yields 256
   logits; `router_top8` does softmax-over-256 → top-8 → renormalize
   (`norm_topk_prob`), matching `Qwen4MoeTextSparseMoeBlock` exactly.
@@ -224,3 +232,16 @@ downloaded.
   step-by-step (`min cos = 0.999999`) and asserting the grouped V-order does not
   match. Caught a host-staging reuse race: overwriting the pinned embed row while
   its async HtoD was in flight — fixed with one pinned row per token.
+
+**4a-4 (QSA) is implemented:**
+- `src/gguf_model.v`: `GgufQsa`, `gguf_qsa_reset` (zeroes KV + indexer-K +
+  rolling pool), `gguf_qsa_step`, and `--gguf-qsa`. Chain: `attn_q` →
+  `deinterleave_qg` → `attn_k`/`attn_v` → `head_norm_rope` → host Q8_0 KV
+  append → `indexer.q_proj`/`k_proj` → indexer norm/RoPE/append/score →
+  `qsa_attend_q8` + `qsa_reduce_gate` → `attn_output`.
+- Gate: `test_gguf_qsa_forward` runs 8 consecutive tokens (two completed indexer
+  groups) with interleaved `attn_q`, asymmetric heads, non-zero RoPE positions,
+  Q8_0 KV, 16:2 GQA, and sigmoid output gating; matches an independent NumPy
+  replay (`cos = 1.000000` every step, indexer cache and scores `cos = 1.0`),
+  asserts a concatenated `[Q|Gate]` reference fails (proving deinterleave), and
+  checks bit-identical replay.

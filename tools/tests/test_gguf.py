@@ -788,3 +788,206 @@ def test_gguf_gdn_forward(vbin, tmp_path):
         a = np.fromfile(out1 / f"gdn_{i}.f32", dtype=np.float32)
         b = np.fromfile(out2 / f"gdn_{i}.f32", dtype=np.float32)
         assert np.array_equal(a, b), f"step {i} differs between identical runs"
+
+
+# ---------------------------------------------------- Phase 4a-4: QSA
+
+
+def _q8_0_dev(vec):
+    """Dequantize a Q8_0 vector the way quant_kv_q8 packs it."""
+    v = np.asarray(vec, dtype=np.float64)
+    out = np.zeros_like(v)
+    for b in range(v.size // 32):
+        blk = v[b * 32:(b + 1) * 32]
+        amax = np.max(np.abs(blk))
+        if amax == 0:
+            continue
+        d = np.float16(np.float32(amax / 127.0))
+        idr = np.float32(127.0) / np.float32(amax)
+        q = np.clip(np.rint(blk * idr), -127, 127)
+        out[b * 32:(b + 1) * 32] = np.float32(d) * q
+    return out
+
+
+def _rope_cs(pos, theta, rot):
+    half = rot // 2
+    f = theta ** (-np.arange(half) / half)
+    a = pos * f
+    return np.cos(a), np.sin(a)
+
+
+def _rms_heads(x, w, nheads, hd, eps=1e-6):
+    xr = np.asarray(x, dtype=np.float64).reshape(nheads, hd)
+    ss = (xr * xr).sum(1, keepdims=True)
+    return (xr * (1.0 / np.sqrt(ss / hd + eps)) * w[None, :]).reshape(-1)
+
+
+def _rope_heads(x, cos, sin, nheads, hd, rot):
+    xr = np.asarray(x, dtype=np.float64).reshape(nheads, hd).copy()
+    half = rot // 2
+    y = xr.copy()
+    y[:, :half] = xr[:, :half] * cos - xr[:, half:rot] * sin
+    y[:, half:rot] = xr[:, half:rot] * cos + xr[:, :half] * sin
+    return y.reshape(-1)
+
+
+def _qsa_ref(W, emb, toks, theta, concat=False):
+    D, HQ, HKV, HD, IH, IHD, RATIO, ROT = 2048, 16, 2, 256, 4, 128, 4, 64
+    qdim, kvdim = HQ * HD, HKV * HD
+    kcache = np.zeros((len(toks), kvdim))
+    vcache = np.zeros((len(toks), kvdim))
+    maxg = len(toks) // RATIO + 1
+    idx_cache = np.zeros((maxg, IHD))
+    roll = np.zeros(IHD)
+    outs, ixq_last = [], None
+    for pos, tok in enumerate(toks):
+        x = emb[tok].astype(np.float64)
+        q8x = _q8_1_dev(x).astype(np.float64)
+        qg = W["attn_q"] @ q8x
+        if concat:
+            qq, gate = qg[:qdim], qg[qdim:]
+        else:
+            qq = qg.reshape(HQ, 2, HD)[:, 0, :].reshape(-1)
+            gate = qg.reshape(HQ, 2, HD)[:, 1, :].reshape(-1)
+        kt = W["attn_k"] @ x
+        vt = W["attn_v"] @ x
+        ixq = W["idx_q"] @ x
+        ixk = W["idx_k"] @ x
+        cos, sin = _rope_cs(pos, theta, ROT)
+        qq = _rope_heads(_rms_heads(qq, W["q_norm"], HQ, HD), cos, sin, HQ, HD, ROT)
+        kt = _rope_heads(_rms_heads(kt, W["k_norm"], HKV, HD), cos, sin, HKV, HD, ROT)
+        ixq = _rope_heads(_rms_heads(ixq, W["iq_norm"], IH, IHD), cos, sin, IH, IHD, ROT)
+        ixq_last = ixq
+        kcache[pos] = _q8_0_dev(kt)
+        vcache[pos] = _q8_0_dev(vt)
+        roll = roll + ixk
+        if pos % RATIO == RATIO - 1:
+            mean = roll / RATIO
+            mean = mean * (1.0 / np.sqrt((mean * mean).sum() / IHD + 1e-6)) * W["ik_norm"]
+            gc, gs = _rope_cs(pos - pos % RATIO, theta, ROT)
+            idx_cache[pos // RATIO] = _rope_heads(mean, gc, gs, 1, IHD, ROT)
+            roll = np.zeros(IHD)
+        nval = pos + 1
+        o = np.zeros((HQ, HD))
+        hpb = HQ // HKV
+        for h in range(HQ):
+            kv = h // hpb
+            sc = (kcache[:nval, kv * HD:(kv + 1) * HD] @ qq[h * HD:(h + 1) * HD]) / np.sqrt(HD)
+            p = np.exp(sc - sc.max())
+            p /= p.sum()
+            o[h] = p @ vcache[:nval, kv * HD:(kv + 1) * HD]
+        y = o.reshape(-1) * _sigmoid(gate)
+        outs.append(W["attn_output"] @ _q8_1_dev(y).astype(np.float64))
+    ng = len(toks) // RATIO
+    scores = []
+    for gi in range(ng):
+        k = idx_cache[gi]
+        tot = 0.0
+        for h in range(IH):
+            qh = ixq_last[h * IHD:(h + 1) * IHD]
+            tot += max(float(qh @ k), 0.0)
+        scores.append(tot / np.sqrt(IHD))
+    return outs, idx_cache[:ng], np.asarray(scores)
+
+
+def test_gguf_qsa_forward(vbin, tmp_path):
+    """8-token QSA: deinterleave, RoPE, Q8_0 KV, indexer pooling, GQA, gating."""
+    rng = np.random.default_rng(29)
+    D, HQ, HKV, HD, IH, IHD = 2048, 16, 2, 256, 4, 128
+    NTOK = 16
+    THETA = 1.0e7
+
+    trips, W = [], {}
+
+    def add(name, dims, gid, raw, dval):
+        trips.append((name, dims, gid, raw))
+        W[name] = dval
+
+    def add_norm(name, n):
+        wf = (1.0 + 0.1 * rng.standard_normal(n)).astype(np.float32)
+        add(name, [n], 0, wf.tobytes(), wf.astype(np.float64))
+
+    r, d = _bf16_raw(rng, D, NTOK)
+    add("token_embd.weight", [D, NTOK], 30, r, d)
+
+    r, dq = _mk_q8_0_ctrl(rng, D, HQ * 2 * HD, 0.006)  # attn_q [2048,8192]
+    add("blk.3.attn_q.weight", [D, HQ * 2 * HD], 8, r, dq)
+    r, d = _bf16_raw(rng, D, HKV * HD)  # attn_k / attn_v [2048,512]
+    add("blk.3.attn_k.weight", [D, HKV * HD], 30, r, d)
+    r, d = _bf16_raw(rng, D, HKV * HD)
+    add("blk.3.attn_v.weight", [D, HKV * HD], 30, r, d)
+    r, dq = _mk_q8_0_ctrl(rng, HQ * HD, D, 0.004)  # attn_output [4096,2048]
+    add("blk.3.attn_output.weight", [HQ * HD, D], 8, r, dq)
+    add_norm("blk.3.attn_q_norm.weight", HD)
+    add_norm("blk.3.attn_k_norm.weight", HD)
+
+    r, d = _bf16_raw(rng, D, IH * IHD)  # indexer.q_proj [2048,512]
+    add("blk.3.indexer.q_proj.weight", [D, IH * IHD], 30, r, d)
+    r, d = _bf16_raw(rng, D, IHD)  # indexer.k_proj [2048,128]
+    add("blk.3.indexer.k_proj.weight", [D, IHD], 30, r, d)
+    add_norm("blk.3.indexer.q_norm.weight", IHD)
+    add_norm("blk.3.indexer.k_norm.weight", IHD)
+
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+        ("qwen4exp.rope.freq_base", _kv_f32("qwen4exp.rope.freq_base", THETA)),
+    ]
+    p = tmp_path / "qsa.gguf"
+    write_gguf_with_data(p, trips, kvs)
+
+    toks = list(range(8))
+    out1 = tmp_path / "run1"
+    r = _run(vbin, "--gguf-qsa", str(p), ",".join(map(str, toks)), str(out1))
+    out = r.stdout + r.stderr
+    if r.returncode != 0 and ("CUDA" in out or "cuInit" in out or "cuMemAlloc" in out
+                              or "cuMemGetInfo" in out):
+        pytest.skip(out.strip().splitlines()[-1] if out.strip() else "no CUDA device")
+    assert r.returncode == 0, out
+    assert "GGUF QSA PASS" in out, out
+
+    Wd = {
+        "attn_q": W["blk.3.attn_q.weight"],
+        "attn_k": W["blk.3.attn_k.weight"],
+        "attn_v": W["blk.3.attn_v.weight"],
+        "attn_output": W["blk.3.attn_output.weight"],
+        "q_norm": W["blk.3.attn_q_norm.weight"],
+        "k_norm": W["blk.3.attn_k_norm.weight"],
+        "idx_q": W["blk.3.indexer.q_proj.weight"],
+        "idx_k": W["blk.3.indexer.k_proj.weight"],
+        "iq_norm": W["blk.3.indexer.q_norm.weight"],
+        "ik_norm": W["blk.3.indexer.k_norm.weight"],
+    }
+    emb = W["token_embd.weight"]
+
+    ref, idx_ref, sc_ref = _qsa_ref(Wd, emb, toks, THETA)
+    cs = []
+    for i in range(len(toks)):
+        eng = np.fromfile(out1 / f"out_{i}.f32", dtype=np.float32)
+        assert eng.size == D
+        cs.append(_cos(eng, ref[i]))
+    print("  QSA step cos:", [f"{c:.6f}" for c in cs])
+    assert min(cs) >= 0.9999, cs
+
+    idx_got = np.fromfile(out1 / "idx.f32", dtype=np.float32).reshape(-1, IHD)
+    assert idx_got.shape == idx_ref.shape, (idx_got.shape, idx_ref.shape)
+    ci = _cos(idx_got.reshape(-1), idx_ref.reshape(-1))
+    sc_got = np.fromfile(out1 / "scores.f32", dtype=np.float32)
+    csco = _cos(sc_got, sc_ref)
+    print(f"  QSA indexer cache cos={ci:.7f}  scores cos={csco:.7f}")
+    assert ci >= 0.9999, ci
+    assert csco >= 0.999, csco
+
+    # Concatenated [Q(4096) | Gate(4096)] must NOT match: proves deinterleave_qg.
+    ref_cat, _, _ = _qsa_ref(Wd, emb, toks, THETA, concat=True)
+    eng0 = np.fromfile(out1 / "out_0.f32", dtype=np.float32)
+    assert _cos(eng0, ref_cat[0]) < 0.999, "concatenated q|gate should not match"
+
+    # determinism
+    out2 = tmp_path / "run2"
+    r2 = _run(vbin, "--gguf-qsa", str(p), ",".join(map(str, toks)), str(out2))
+    assert r2.returncode == 0, (r2.stdout + r2.stderr)
+    for i in range(len(toks)):
+        a = np.fromfile(out1 / f"out_{i}.f32", dtype=np.float32)
+        b = np.fromfile(out2 / f"out_{i}.f32", dtype=np.float32)
+        assert np.array_equal(a, b), f"step {i} differs between identical runs"

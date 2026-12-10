@@ -596,6 +596,192 @@ fn gguf_gdn_step(drv &CudaDriver, kt &KernelTable, g &GgufGdn, qkv_gate &GpuTens
 	gguf_gemv(drv, kt, ssm_out, 0, g.q8, g.d8, g.s8, out_ptr, stream)!
 }
 
+// ------------------------------------------------------------ QSA (full attention)
+//
+// Mirrors `.q4e` `run_qsa`, but the GGUF `attn_q` [2048,8192] is per-head
+// interleaved `[h0_q(256), h0_gate(256), …]`, so it is deinterleaved into
+// contiguous q[4096] + gate[4096] first. The indexer projections are split
+// tensors (`indexer.q_proj` / `indexer.k_proj`); there is no `indexer.w` — the
+// head weights are the constant 1/sqrt(128) folded into `qwen4_qsa_index`. RoPE
+// is HF rotate_half over the first 64 dims of every head (including the 128-dim
+// indexer heads), matching `qsa_sm61.cu`; norms are boot-unfolded.
+
+const qsa_kv_token_bytes = (qsa_hkv * qsa_head_dim / 32) * 34 // 544 B, Q8_0
+
+pub struct GgufQsa {
+pub mut:
+	x_rows  voidptr // pinned len * d_model f32 (one row per token)
+	out_rows voidptr // pinned len * d_model f32
+	idx_h   voidptr // pinned maxg * indexer_head_dim f32
+	score_h voidptr // pinned maxg f32
+	h_rope  voidptr // pinned 128 f32 (pos cos/sin, group cos/sin)
+	h_kv    voidptr // pinned 4096 B: k f32 | v f32 | k q8 | v q8
+	idx_na  voidptr // pinned 1 i32
+
+	qg     u64 // qsa_hq * 2 * head_dim f32 (interleaved)
+	qbuf   u64 // qsa_hq * head_dim f32
+	gate   u64 // qsa_hq * head_dim f32
+	kt     u64 // qsa_hkv * head_dim f32
+	vt     u64 // qsa_hkv * head_dim f32
+	idx_q  u64 // indexer_heads * indexer_head_dim f32
+	idx_kt u64 // indexer_head_dim f32
+	idx_rl u64 // indexer_head_dim f32 (rolling pool sum)
+	idx_c  u64 // maxg * indexer_head_dim f32
+	scores u64 // maxg f32
+	active u64 // maxg u16
+	nact   u64 // 1 i32
+	kv_k   u64 // len * 544 B
+	kv_v   u64 // len * 544 B
+	o      u64 // qsa_hq * head_dim f32
+	rope   u64 // 128 f32
+	po     u64 // qsa_hq * 8 * head_dim f32
+	pm     u64 // qsa_hq * 8 f32
+	pl     u64 // qsa_hq * 8 f32
+	xdev   u64 // d_model f32
+	outdev u64 // d_model f32
+	q8     u64 // qsa_hq * head_dim i8
+	d8     u64
+	s8     u64
+}
+
+fn gguf_qsa_maxg(len int) int {
+	return len / indexer_ratio + 1
+}
+
+fn gguf_qsa_alloc(drv &CudaDriver, len int) !GgufQsa {
+	qdim := qsa_hq * qsa_head_dim
+	kv_dim := qsa_hkv * qsa_head_dim
+	maxg := gguf_qsa_maxg(len)
+	nb := u64(cdiv(qdim, 32))
+	return GgufQsa{
+		x_rows:  drv.host_alloc(u64(len * d_model) * 4, 0)!
+		out_rows: drv.host_alloc(u64(len * d_model) * 4, 0)!
+		idx_h:   drv.host_alloc(u64(maxg * indexer_head_dim) * 4, 0)!
+		score_h: drv.host_alloc(u64(maxg) * 4, 0)!
+		h_rope:  drv.host_alloc(512, 0)!
+		h_kv:    drv.host_alloc(4096, 0)!
+		idx_na:  drv.host_alloc(4, 0)!
+		qg:      drv.mem_alloc(u64(qdim) * 2 * 4)!
+		qbuf:    drv.mem_alloc(u64(qdim) * 4)!
+		gate:    drv.mem_alloc(u64(qdim) * 4)!
+		kt:      drv.mem_alloc(u64(kv_dim) * 4)!
+		vt:      drv.mem_alloc(u64(kv_dim) * 4)!
+		idx_q:   drv.mem_alloc(u64(indexer_heads * indexer_head_dim) * 4)!
+		idx_kt:  drv.mem_alloc(u64(indexer_head_dim) * 4)!
+		idx_rl:  drv.mem_alloc(u64(indexer_head_dim) * 4)!
+		idx_c:   drv.mem_alloc(u64(maxg * indexer_head_dim) * 4)!
+		scores:  drv.mem_alloc(u64(maxg) * 4)!
+		active:  drv.mem_alloc(u64(maxg) * 2)!
+		nact:    drv.mem_alloc(4)!
+		kv_k:    drv.mem_alloc(u64(len) * u64(qsa_kv_token_bytes))!
+		kv_v:    drv.mem_alloc(u64(len) * u64(qsa_kv_token_bytes))!
+		o:       drv.mem_alloc(u64(qdim) * 4)!
+		rope:    drv.mem_alloc(128 * 4)!
+		po:      drv.mem_alloc(u64(qdim * 8) * 4)!
+		pm:      drv.mem_alloc(u64(qsa_hq * 8) * 4)!
+		pl:      drv.mem_alloc(u64(qsa_hq * 8) * 4)!
+		xdev:    drv.mem_alloc(u64(d_model) * 4)!
+		outdev:  drv.mem_alloc(u64(d_model) * 4)!
+		q8:      drv.mem_alloc(u64(qdim))!
+		d8:      drv.mem_alloc(nb * 4)!
+		s8:      drv.mem_alloc(nb * 4)!
+	}
+}
+
+fn gguf_qsa_free(drv &CudaDriver, g &GgufQsa) {
+	for p in [g.x_rows, g.out_rows, g.idx_h, g.score_h, g.h_rope, g.h_kv, g.idx_na] {
+		drv.host_free(p)
+	}
+	for p in [g.qg, g.qbuf, g.gate, g.kt, g.vt, g.idx_q, g.idx_kt, g.idx_rl, g.idx_c,
+		g.scores, g.active, g.nact, g.kv_k, g.kv_v, g.o, g.rope, g.po, g.pm, g.pl, g.xdev,
+		g.outdev, g.q8, g.d8, g.s8] {
+		drv.mem_free(p)
+	}
+}
+
+fn gguf_qsa_reset(drv &CudaDriver, kt &KernelTable, g &GgufQsa, len int, stream voidptr) ! {
+	maxg := gguf_qsa_maxg(len)
+	tot := len * qsa_kv_token_bytes
+	kt.qwen4_zero_f32(drv, u32(cdiv(tot / 4, 256)), 1, 1, 256, 1, 1, 0, stream, g.kv_k,
+		i32(tot / 4))!
+	kt.qwen4_zero_f32(drv, u32(cdiv(tot / 4, 256)), 1, 1, 256, 1, 1, 0, stream, g.kv_v,
+		i32(tot / 4))!
+	kt.qwen4_zero_f32(drv, u32(cdiv(maxg * indexer_head_dim, 256)), 1, 1, 256, 1, 1, 0, stream,
+		g.idx_c, i32(maxg * indexer_head_dim))!
+	kt.qwen4_zero_f32(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.idx_rl, i32(indexer_head_dim))!
+}
+
+// One QSA token at position `pos`: x_ptr[d_model] -> out_ptr[d_model].
+fn gguf_qsa_step(drv &CudaDriver, kt &KernelTable, g &GgufQsa, attn_q &GpuTensor,
+	attn_k &GpuTensor, attn_v &GpuTensor, attn_output &GpuTensor, q_norm &GpuTensor,
+	k_norm &GpuTensor, idx_q_proj &GpuTensor, idx_k_proj &GpuTensor, idx_q_norm &GpuTensor,
+	idx_k_norm &GpuTensor, x_ptr u64, out_ptr u64, pos int, theta f64, stream voidptr) ! {
+	qdim := qsa_hq * qsa_head_dim
+	kv_dim := qsa_hkv * qsa_head_dim
+
+	kt.qwen4_quant_q8_1(drv, u32(cdiv(d_model / 32, 256)), 1, 1, 256, 1, 1, 0, stream,
+		x_ptr, g.q8, g.d8, g.s8, i32(d_model))!
+	gguf_gemv(drv, kt, attn_q, 0, g.q8, g.d8, g.s8, g.qg, stream)!
+	kt.qwen4_qsa_deinterleave_qg(drv, u32(cdiv(qdim, 256)), 1, 1, 256, 1, 1, 0, stream, g.qg,
+		g.qbuf, g.gate, qsa_hq, qsa_head_dim)!
+	gguf_gemv(drv, kt, attn_k, x_ptr, 0, 0, 0, g.kt, stream)!
+	gguf_gemv(drv, kt, attn_v, x_ptr, 0, 0, 0, g.vt, stream)!
+	gguf_gemv(drv, kt, idx_q_proj, x_ptr, 0, 0, 0, g.idx_q, stream)!
+	gguf_gemv(drv, kt, idx_k_proj, x_ptr, 0, 0, 0, g.idx_kt, stream)!
+
+	// pos and group-start cos/sin, then upload once
+	gstart := pos - (pos % indexer_ratio)
+	rope_cs(pos, theta, unsafe { &f32(g.h_rope) }, fp_at(g.h_rope, 32 * 4))
+	rope_cs(gstart, theta, fp_at(g.h_rope, 64 * 4), fp_at(g.h_rope, 96 * 4))
+	drv.memcpy_htod_async(g.rope, g.h_rope, 512, stream)!
+
+	kt.qwen4_head_norm_rope_f32(drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, stream, g.qbuf,
+		q_norm.d_ptr, g.rope, g.rope + 32 * 4, g.qbuf, qsa_hq, qsa_head_dim, qsa_rot, f32(1e-6))!
+	kt.qwen4_head_norm_rope_f32(drv, u32(qsa_hkv), 1, 1, 256, 1, 1, 0, stream, g.kt, k_norm.d_ptr,
+		g.rope, g.rope + 32 * 4, g.kt, qsa_hkv, qsa_head_dim, qsa_rot, f32(1e-6))!
+	kt.qwen4_head_norm_rope_f32(drv, u32(indexer_heads), 1, 1, 256, 1, 1, 0, stream, g.idx_q,
+		idx_q_norm.d_ptr, g.rope, g.rope + 32 * 4, g.idx_q, indexer_heads, indexer_head_dim,
+		qsa_rot, f32(1e-6))!
+
+	// Q8_0 KV append: DtoH k/v, quantise on the host, HtoD into the cache.
+	drv.memcpy_dtoh_async(g.h_kv, g.kt, u64(kv_dim) * 4, stream)!
+	drv.memcpy_dtoh_async(unsafe { voidptr(u64(g.h_kv) + 2048) }, g.vt, u64(kv_dim) * 4,
+		stream)!
+	drv.stream_sync(stream)!
+	quant_kv_q8(unsafe { &f32(g.h_kv) }, kv_dim, unsafe { &u8(g.h_kv) })
+	quant_kv_q8(unsafe { &f32(u64(g.h_kv) + 2048) }, kv_dim, unsafe { &u8(u64(g.h_kv) + 1024) })
+	kv_off := u64(pos * qsa_kv_token_bytes)
+	drv.memcpy_htod_async(g.kv_k + kv_off, g.h_kv, u64(qsa_kv_token_bytes), stream)!
+	drv.memcpy_htod_async(g.kv_v + kv_off, unsafe { voidptr(u64(g.h_kv) + 1024) },
+		u64(qsa_kv_token_bytes), stream)!
+
+	kt.qwen4_qsa_indexer_append(drv, 1, 1, 1, 128, 1, 1, 0, stream, g.idx_c, g.idx_rl,
+		g.idx_kt, idx_k_norm.d_ptr, g.rope + 64 * 4, g.rope + 96 * 4, f32(1e-6), pos, qsa_rot)!
+
+	n_valid := pos + 1
+	ngroups := n_valid / indexer_ratio
+	bypass := if ngroups <= indexer_budget / indexer_ratio { 1 } else { 0 }
+	kt.qwen4_qsa_index(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.idx_q, g.idx_c, n_valid, bypass,
+		g.scores, g.active, g.nact)!
+	mut n_active := ngroups
+	if bypass == 0 {
+		drv.memcpy_dtoh_async(g.idx_na, g.nact, 4, stream)!
+		drv.stream_sync(stream)!
+		n_active = int(unsafe { *&i32(g.idx_na) })
+	}
+	tail_from := ngroups * indexer_ratio
+	n_tail := n_valid - tail_from
+
+	kt.qwen4_qsa_attend_q8(drv, 2, 8, 1, 256, 1, 1, 0, stream, g.qbuf, g.kv_k, g.kv_v,
+		g.active, n_active, tail_from, n_tail, g.po, g.pm, g.pl)!
+	kt.qwen4_qsa_reduce_gate(drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, stream, g.po, g.pm, g.pl,
+		g.gate, g.o)!
+
+	kt.qwen4_quant_q8_1(drv, u32(cdiv(qdim / 32, 256)), 1, 1, 256, 1, 1, 0, stream, g.o, g.q8,
+		g.d8, g.s8, i32(qdim))!
+	gguf_gemv(drv, kt, attn_output, 0, g.q8, g.d8, g.s8, out_ptr, stream)!
+}
+
 pub fn (m &GgufModel) free_host() {
 	m.embed.munmap()
 	for r in m.routed {
@@ -856,4 +1042,95 @@ fn run_gguf_gdn_cli(path string, toks []int, out_dir string) ! {
 	gguf_gdn_free(&drv, &gdn)
 	m.free_host()
 	println('GGUF GDN PASS steps=${toks.len}')
+}
+
+// ------------------------------------------------------------------ QSA CLI
+
+pub fn cmd_gguf_qsa(rest []string) {
+	if rest.len < 3 {
+		println('usage: --gguf-qsa <file.gguf> <t0,t1,...> <out_dir>')
+		exit(2)
+	}
+	mut toks := []int{}
+	for s in rest[1].split(',') {
+		toks << s.int()
+	}
+	run_gguf_qsa_cli(rest[0], toks, rest[2]) or {
+		eprintln('GGUF QSA FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_qsa_cli(path string, toks []int, out_dir string) ! {
+	if toks.len == 0 {
+		return error('gguf-qsa: empty token list')
+	}
+	println('GGUF QSA')
+	gf := gguf_open(path)!
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut m := gguf_model_open(path, &drv, &kt)!
+	ei := gf.find('token_embd.weight')
+	if ei < 0 {
+		return error('gguf-qsa: no token_embd.weight')
+	}
+	m.embed_dim = int(gf.tensors[ei].dims[0])
+	tok_rows := int(gf.tensors[ei].dims[1])
+	for t in toks {
+		if t < 0 || t >= tok_rows {
+			return error('gguf-qsa: token ${t} out of range [0, ${tok_rows})')
+		}
+	}
+	theta := if gf.rope_freq_base != 0 { gf.rope_freq_base } else { 10000000.0 }
+
+	attn_q := m.gt('blk.3.attn_q.weight')!
+	attn_k := m.gt('blk.3.attn_k.weight')!
+	attn_v := m.gt('blk.3.attn_v.weight')!
+	attn_output := m.gt('blk.3.attn_output.weight')!
+	q_norm := m.gt('blk.3.attn_q_norm.weight')!
+	k_norm := m.gt('blk.3.attn_k_norm.weight')!
+	idx_q_proj := m.gt('blk.3.indexer.q_proj.weight')!
+	idx_k_proj := m.gt('blk.3.indexer.k_proj.weight')!
+	idx_q_norm := m.gt('blk.3.indexer.q_norm.weight')!
+	idx_k_norm := m.gt('blk.3.indexer.k_norm.weight')!
+
+	qsa := gguf_qsa_alloc(&drv, toks.len)!
+	stream := drv.stream_create()!
+	gguf_qsa_reset(&drv, &kt, &qsa, toks.len, stream)!
+	drv.stream_sync(stream)!
+
+	for step, tok in toks {
+		m.embed_row(tok, unsafe { &f32(u64(qsa.x_rows) + u64(step * d_model) * 4) })
+	}
+	for step, _ in toks {
+		drv.memcpy_htod_async(qsa.xdev, unsafe { voidptr(u64(qsa.x_rows) + u64(step * d_model) * 4) },
+			u64(d_model) * 4, stream)!
+		gguf_qsa_step(&drv, &kt, &qsa, &attn_q, &attn_k, &attn_v, &attn_output, &q_norm,
+			&k_norm, &idx_q_proj, &idx_k_proj, &idx_q_norm, &idx_k_norm, qsa.xdev, qsa.outdev,
+			step, theta, stream)!
+		drv.memcpy_dtoh_async(unsafe { voidptr(u64(qsa.out_rows) + u64(step * d_model) * 4) },
+			qsa.outdev, u64(d_model) * 4, stream)!
+	}
+	ng := toks.len / indexer_ratio
+	if ng > 0 {
+		drv.memcpy_dtoh_async(qsa.idx_h, qsa.idx_c, u64(ng * indexer_head_dim) * 4, stream)!
+		drv.memcpy_dtoh_async(qsa.score_h, qsa.scores, u64(ng) * 4, stream)!
+	}
+	drv.stream_sync(stream)!
+
+	os.mkdir_all(out_dir) or { return error('mkdir ${out_dir}: ${err}') }
+	for step in 0 .. toks.len {
+		_ = C.qw4_write_file('${out_dir}/out_${step}.f32'.str,
+			unsafe { voidptr(u64(qsa.out_rows) + u64(step * d_model) * 4) }, u64(d_model) * 4)
+	}
+	if ng > 0 {
+		_ = C.qw4_write_file('${out_dir}/idx.f32'.str, qsa.idx_h,
+			u64(ng * indexer_head_dim) * 4)
+		_ = C.qw4_write_file('${out_dir}/scores.f32'.str, qsa.score_h, u64(ng) * 4)
+	}
+	gguf_qsa_free(&drv, &qsa)
+	m.free_host()
+	println('GGUF QSA PASS steps=${toks.len} groups=${ng}')
 }
