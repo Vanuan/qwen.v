@@ -85,6 +85,45 @@ def _kv_str_array(key: str, vals) -> bytes:
 def _align_up(x: int, a: int) -> int:
     return (x + a - 1) // a * a
 
+def write_gguf_with_data(path, tensors, kvs, alignment=32):
+    """Like write_synthetic_gguf but each tensor carries real `raw` bytes.
+
+    `tensors` is a list of (name, dims, gtype_id, raw_bytes). Data is laid out at
+    data_start with per-tensor alignment; the parser's abs_offset points at it.
+    """
+    header = b"GGUF" + struct.pack("<I", 3)
+    header += struct.pack("<Q", len(tensors)) + struct.pack("<Q", len(kvs))
+    for _k, v in kvs:
+        header += v
+
+    def infos_with(rels):
+        out = b""
+        for (name, dims, gtype, _raw), rel in zip(tensors, rels):
+            out += _gstr(name) + struct.pack("<I", len(dims))
+            for d in dims:
+                out += struct.pack("<Q", d)
+            out += struct.pack("<I", gtype) + struct.pack("<Q", rel)
+        return out
+
+    placeholder = infos_with([0] * len(tensors))
+    header_len = len(header) + len(placeholder)
+    data_start = _align_up(header_len, alignment)
+
+    rels, data, cum = [], bytearray(), 0
+    for _name, _dims, _gtype, raw in tensors:
+        cum = _align_up(cum, alignment)
+        if len(data) < cum:
+            data += b"\x00" * (cum - len(data))
+        rels.append(cum)
+        data += raw
+        cum += len(raw)
+
+    header += infos_with(rels)
+    pad = data_start - len(header)
+    body = bytearray(b"\x00" * pad) + data
+    path.write_bytes(header + bytes(body))
+    return data_start
+
 
 def write_synthetic_gguf(path, tensors, kvs, alignment=32):
     """Write a minimal but well-formed GGUF v3 file.
@@ -342,3 +381,99 @@ def test_gguf_kernel_parity(tmp_path):
         assert line is not None, (t, out)
         assert "OK" in line and "FAIL" not in line, (t, line)
     assert "qsa_deinterleave_qg" in out and "mismatches=0" in out, out
+
+
+# ------------------------------------------------------- model load + dispatch
+_FIN16 = {8: [0], 12: [0, 2], 13: [0, 2], 14: [208], 23: [0]}
+
+
+def _mk_quant(rng, qtype, n_in, n_out):
+    _name, be, bb = GGML_TYPES[qtype]
+    blk = n_in // be
+    raw = bytearray(rng.integers(0, 256, n_out * blk * bb, dtype=np.uint8).tobytes())
+    for r in range(n_out):
+        for bi in range(blk):
+            off = (r * blk + bi) * bb
+            for fo in _FIN16[qtype]:
+                v = np.float16(rng.uniform(-0.5, 0.5)).view(np.uint16).tobytes()
+                raw[off + fo] = v[0]
+                raw[off + fo + 1] = v[1]
+    return raw
+
+
+def _q8_1_dev(x):
+    """Replicate qwen4_quant_q8_1: d=amax/127, id=127/amax, rn, s=d*sum."""
+    x = np.asarray(x, dtype=np.float32)
+    n = x.size
+    xq = np.zeros(n, dtype=np.float32)
+    for b in range(n // 32):
+        blk = x[b * 32:(b + 1) * 32]
+        amax = np.float32(np.max(np.abs(blk)))
+        if amax == 0:
+            continue
+        d = np.float32(amax / np.float32(127.0))
+        idr = np.float32(np.float32(127.0) / amax)
+        v = np.clip(np.rint(np.float32(blk * idr)).astype(np.int32), -128, 127)
+        xq[b * 32:(b + 1) * 32] = (d * v.astype(np.float32)).astype(np.float32)
+    return xq
+
+
+def _cos(a, b):
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+
+def test_gguf_model_load_dispatch(vbin, tmp_path):
+    from gguf.quants import dequantize
+
+    rng = np.random.default_rng(11)
+    spec = [(8, 64, 8), (12, 256, 8), (13, 256, 8), (14, 256, 8),
+            (23, 256, 8), (0, 64, 8), (30, 64, 8)]
+    cases = []  # (name, [n_in,n_out], gid, raw, deq)
+    for gid, nin, nout in spec:
+        name = f"ggml.t.{GGML_TYPES[gid][0]}"
+        if gid == 0:
+            W = (rng.standard_normal((nout, nin)) * 0.1).astype(np.float32)
+            raw, deq = W.tobytes(), W.astype(np.float64)
+        elif gid == 30:
+            Wf = (rng.standard_normal((nout, nin)) * 0.1).astype(np.float32)
+            bits = (Wf.view(np.uint32) >> 16).astype(np.uint16)
+            raw = bits.tobytes()
+            deq = ((bits.astype(np.uint32) << 16).view(np.float32)).astype(np.float64)
+        else:
+            raw = _mk_quant(rng, gid, nin, nout)
+            deq = dequantize(np.frombuffer(bytes(raw), np.uint8).reshape(nout, -1),
+                             gguf.GGMLQuantizationType(gid)).astype(np.float64)
+        cases.append((name, [nin, nout], gid, raw, deq))
+
+    embW = (rng.standard_normal((8, 64)) * 0.1).astype(np.float32)
+    emb = (embW.view(np.uint32) >> 16).astype(np.uint16).tobytes()
+    cases.append(("token_embd.weight", [64, 8], 30, emb, None))
+    cases.append(("blk.0.ffn_gate_exps.weight", [32, 2], 8, _mk_quant(rng, 8, 32, 2), None))
+    cases.append(("blk.40.mtp.weight", [32, 1], 8, _mk_quant(rng, 8, 32, 1), None))
+
+    kvs = [
+        ("general.architecture", _kv_str("general.architecture", "qwen4exp")),
+        ("qwen4exp.block_count", _kv_u32("qwen4exp.block_count", 41)),
+    ]
+    p = tmp_path / "model.gguf"
+    write_gguf_with_data(p, [(n, d, g, r) for (n, d, g, r, _dq) in cases], kvs)
+
+    dump = tmp_path / "dump"
+    r = _run(vbin, "--gguf-load", str(p), "--dump-dir", str(dump))
+    out = r.stdout + r.stderr
+    if r.returncode != 0 and ("CUDA" in out or "cuInit" in out or "cuMemAlloc" in out):
+        pytest.skip(out.strip().splitlines()[-1] if out.strip() else "no CUDA device")
+    assert r.returncode == 0, out
+    assert "GGUF LOAD PASS" in out, out
+    assert "gpu=7 routed=1 mtp_skipped=1" in out, out
+
+    for name, dims, gid, _raw, deq in cases[:7]:
+        nin, nout = dims
+        x = np.fromfile(dump / f"{name}.x.f32", dtype=np.float32)
+        y = np.fromfile(dump / f"{name}.y.f32", dtype=np.float32)
+        assert x.size == nin and y.size == nout, (name, x.size, y.size)
+        act = x.astype(np.float64) if gid in (0, 30) else _q8_1_dev(x).astype(np.float64)
+        c = _cos(y, deq @ act)
+        assert c >= 0.9999, (name, c)

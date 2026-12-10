@@ -108,26 +108,34 @@ CLI `--gguf-engram-test <f> [--dump <bin>]` opens the Q8_0 file, gathers one
 token's 16 rows, checks the `s8 = d8·sum` invariant, dumps the 2,560 B packet,
 and asserts the 10,000-lookup page-cache/RSS delta stays under 8 MiB.
 
-## 4. `GgufModel` dispatch table (next step)
+## 4. `GgufModel` dispatch table (implemented — `src/gguf_model.v`)
 
 Per tensor the forward pass needs `(device_ptr, n_in, n_out, ggml_type)` so a
-single launcher can pick the right GEMV/GEMM kernel and byte stride:
+single launcher can pick the right GEMV kernel and byte stride:
 
 ```
-GgufTensorRef { d_ptr: u64, n_in: int, n_out: int, gtype: u32 }
+GpuTensor { name, d_ptr: u64, n_in: int, n_out: int, gtype: GgmlType, nbytes: u64 }
 GgufModel {
-    g: GgufFile
-    dense: []GgufTensorRef   // uploaded to the dense VRAM section
-    shared: []GgufTensorRef  // uploaded to the shared-expert section
-    experts: []GgufTensorRef // zero-copy host mmap (routed)
-    embed: GgufTensorMap     // host BF16 token_embd
-    engram: EngramIo         // dual-format
+    slab: u64                       // one cuMemAlloc of plan.total_bytes
+    plan: ArenaPlan                 // weights + KV/indexer ladder + state + scratch
+    tensors: []GpuTensor            // streamed GPU weights (7 core types)
+    embed: GgufTensorMap            // host BF16 token_embd (mmap, zero-copy)
+    routed: []GgufTensorMap         // host routed experts (mmap)
 }
 ```
 
-The Arena v2 layout is the Phase 0 budget unchanged: GPU weights
-1825.4 MiB + 32k Q8_0 KV 340 + indexer-K 40 + GDN 60 + conv 2.8 + PLE conv 0.3 +
-HC 0.03 + scratch 32 ≈ **2300.5 MiB** (leaves ≈ 1.68 GiB for optional pinning).
+* `gguf_gemv(drv, kt, t, x_f32, x_q8, d8, s8, y, stream)` dispatches across the 7
+  GPU types (Q6_K uses 56 rows/block, the rest 32).
+* `gguf_model_open` sizes the Arena-v2 slab from the parsed header
+  (`gguf_plan_arena`): weights + `kv_size/idx_k_size` at the largest context in
+  `[32768,16384,8192,4096]` that fits with 64 MiB headroom, degrading cleanly.
+  GPU tensors stream in with `POSIX_FADV_DONTNEED`; `token_embd` + routed experts
+  are mmap'd; `blk.40.*` is skipped. `embed_row` does the BF16→F32 row lookup.
+* `--gguf-load <f> [--dump-dir <d>]` loads a file and (optionally) dumps each
+  tensor's activation + GEMV output for parity against `gguf.quants.dequantize`.
+
+Arena v2 budget on the GTX 1050 Ti is the Phase 0 estimate (weights ≈ 1825 MiB +
+32k KV + state + 32 MiB scratch ≈ 2.3 GiB).
 
 ## 5. Tests (`tools/tests/test_gguf.py`)
 
