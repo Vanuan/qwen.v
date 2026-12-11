@@ -2265,6 +2265,118 @@ fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int) ! {
 	println('DONE pos=${rt.pos}')
 }
 
+// ------------------------------------------------------------------ bench CLI
+//
+// Isolated per-(type,n_in,n_out) GEMV bandwidth on the real GGUF weights: one
+// representative tensor per signature, `iters` back-to-back launches on one
+// stream, one sync. `ms/token` weights each signature by how many tensors share
+// it, so the sum is the per-token GPU weight-read budget.
+
+pub fn cmd_gguf_bench(rest []string) {
+	if rest.len < 1 {
+		println('usage: --gguf-bench <model.gguf> [iters]')
+		exit(2)
+	}
+	iters := if rest.len > 1 { rest[1].int() } else { 40 }
+	run_gguf_bench(rest[0], iters) or {
+		eprintln('GGUF BENCH FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_bench(path string, iters int) ! {
+	println('GGUF BENCH iters=${iters}')
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut m := gguf_model_open(path, &drv, &kt)!
+
+	mut maxin := 32
+	mut maxout := 1
+	for t in m.tensors {
+		if t.n_in > maxin {
+			maxin = t.n_in
+		}
+		if t.n_out > maxout {
+			maxout = t.n_out
+		}
+	}
+	x := drv.mem_alloc(u64(maxin) * 4)!
+	y := drv.mem_alloc(u64(maxout) * 4)!
+	q8 := drv.mem_alloc(u64(maxin))!
+	nb := u64(cdiv(maxin, 32))
+	d8 := drv.mem_alloc(nb * 4)!
+	s8 := drv.mem_alloc(nb * 4)!
+	stream := drv.stream_create()!
+	kt.qwen4_zero_f32(&drv, u32(cdiv(maxin, 256)), 1, 1, 256, 1, 1, 0, stream, x, i32(maxin))!
+	kt.qwen4_quant_q8_1(&drv, u32(cdiv(maxin / 32, 256)), 1, 1, 256, 1, 1, 0, stream, x, q8,
+		d8, s8, i32(maxin))!
+	drv.stream_sync(stream)!
+
+	mut group_of := map[string]int{}
+	mut reps := []int{}
+	mut counts := []int{}
+	mut byts := []u64{}
+	for i, t in m.tensors {
+		if !t.gtype.is_gpu() {
+			continue
+		}
+		key := '${t.gtype.id()}:${t.n_in}:${t.n_out}'
+		if key in group_of {
+			gi := group_of[key]
+			counts[gi]++
+			byts[gi] += t.nbytes
+		} else {
+			group_of[key] = reps.len
+			reps << i
+			counts << 1
+			byts << t.nbytes
+		}
+	}
+
+	println('  type      n_in    n_out   cnt     MiB    GB/s  ms/tok')
+	mut tot_ms := f64(0)
+	mut tot_mb := f64(0)
+	for gi in 0 .. reps.len {
+		t := m.tensors[reps[gi]]
+		label := ggml_type_name(u32(t.gtype.id()))
+		mut warm_ok := true
+		for _ in 0 .. 2 {
+			gguf_gemv(&drv, &kt, &t, x, q8, d8, s8, y, stream) or {
+				println('  ${label} ${t.n_in}x${t.n_out} FAIL: ${err}')
+				warm_ok = false
+				break
+			}
+		}
+		if !warm_ok {
+			continue
+		}
+		drv.stream_sync(stream)!
+		t0 := C.qw4_now_us()
+		for _ in 0 .. iters {
+			gguf_gemv(&drv, &kt, &t, x, q8, d8, s8, y, stream) or { break }
+		}
+		drv.stream_sync(stream)!
+		dt_us := C.qw4_now_us() - t0
+		mb := f64(byts[gi]) / 1048576.0
+		gbs := if dt_us > 0 { f64(t.nbytes) * f64(iters) / (f64(dt_us) * 1e3) } else { f64(0) }
+		gms := if gbs > 0 { f64(byts[gi]) / (gbs * 1e9) * 1e3 } else { f64(0) }
+		tot_ms += gms
+		tot_mb += mb
+		println('  ${label:-8} ${t.n_in:>6} ${t.n_out:>7} ${counts[gi]:>5} ${mb:>7.1f} ${gbs:>6.1f} ${gms:>7.2f}')
+	}
+	tot_gbs := if tot_ms > 0 { tot_mb * 1048576.0 / (tot_ms * 1e6) } else { f64(0) }
+	println('  TOTAL ${tot_mb:>7.1f} MiB  ${tot_ms:>7.2f} ms/token  (${tot_gbs:.1f} GB/s aggregate)')
+
+	drv.mem_free(x)
+	drv.mem_free(y)
+	drv.mem_free(q8)
+	drv.mem_free(d8)
+	drv.mem_free(s8)
+	m.free_host()
+}
+
 // ------------------------------------------------------------------ serve CLI
 
 pub fn cmd_gguf_serve(rest []string) {

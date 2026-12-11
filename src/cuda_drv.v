@@ -506,6 +506,7 @@ fn main() {
 		'--gguf-logits' { cmd_gguf_logits(args[2..]) }
 		'--gguf-gen' { cmd_gguf_gen(args[2..]) }
 		'--gguf-profile' { cmd_gguf_profile(args[2..]) }
+		'--gguf-bench' { cmd_gguf_bench(args[2..]) }
 		'--gguf-serve' { cmd_gguf_serve(args[2..]) }
 		'--gguf-engram-test' { cmd_gguf_engram_test(args[2..]) }
 		'--version' {

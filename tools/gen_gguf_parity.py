@@ -35,12 +35,16 @@ SIZES = {
 # 260 for the HC inject projection), plus unaligned starts for byte-load paths.
 CASES = [
     (QT.Q8_0, 2048, 512, 2),
+    (QT.Q8_0, 256, 512, 2),
+    (QT.Q8_0, 2048, 260, 0),
     (QT.Q4_K, 2048, 512, 0),
     (QT.Q5_K, 4096, 256, 0),
     (QT.Q6_K, 2048, 512, 2),
+    (QT.Q6_K, 4096, 2048, 2),
     (QT.IQ4_XS, 8192, 128, 1),
     (QT.F32, 2048, 260, 0),
     (QT.BF16, 8192, 260, 0),
+    (QT.BF16, 2048, 64, 0),
 ]
 
 # fp16 scale-field byte offsets whose contents we overwrite with a finite value.

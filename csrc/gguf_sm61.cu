@@ -60,8 +60,10 @@ __device__ __forceinline__ void k4_scale_min(const uint8_t *sc, int s,
     }
 }
 
-// IQ4_NL / IQ4_XS signed lookup table.
-__device__ __constant__ int8_t k_iq4nl[16] = {
+// IQ4_NL / IQ4_XS signed lookup table. NOT __constant__: real nibble indices are
+// data-dependent, and a __constant__ LUT serialises up to 32-way per warp. A
+// __device__ array is served from L1 / the read-only cache instead.
+__device__ const int8_t k_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
     1, 13, 25, 38, 53, 69, 89, 113};
 
@@ -86,6 +88,31 @@ qwen4_gemv_gguf_q8_0(const uint8_t *__restrict__ w, const int8_t *__restrict__ q
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 4;
     const size_t rowb = (size_t)nb * 34;
+
+    // Short-n_in path (n_in <= 256, e.g. hc_up [256,8192]): 8 lanes per row
+    // (one lane per 32-weight sub-block), 4 rows per warp -> 0 idle lanes,
+    // 3-step width-8 reduce. The general path below leaves 24 lanes idle here.
+    if (nb <= 8) {
+        const int g = lane >> 3, l = lane & 7;   // g = row within warp, l = sub-block
+        const int row = r0 + g;
+        float part = 0.0f;
+        if (row < n_out && l < nb) {
+            const uint8_t *p = w + (size_t)row * rowb + (size_t)l * 34;
+            const int8_t *xb = q8 + ((size_t)l << 5);
+            int s = 0;
+            _Pragma("unroll")
+            for (int i = 0; i < 8; ++i)
+                s = __dp4a((int)ld4_u16(p + 2 + i * 4),
+                           *reinterpret_cast<const int *>(xb + i * 4), s);
+            part = (float)s * h2f_u16((uint16_t)p[0] | ((uint16_t)p[1] << 8)) *
+                   __ldg(d8 + l);
+        }
+        part += __shfl_down_sync(0xffffffffu, part, 1, 8);
+        part += __shfl_down_sync(0xffffffffu, part, 2, 8);
+        part += __shfl_down_sync(0xffffffffu, part, 4, 8);
+        if (l == 0 && row < n_out) y[row] = part;
+        return;
+    }
     const bool v0 = r0 < n_out, v1 = r0 + 1 < n_out, v2 = r0 + 2 < n_out,
                v3 = r0 + 3 < n_out;
     float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
