@@ -1,0 +1,20 @@
+{
+  "name": "@qwen4/harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "module": "src/server.ts",
+  "description": "Agentic harness for the bare-metal Qwen4 engine: OpenAI-compatible gateway, Qwen4 stream parser, and telemetry HUD.",
+  "scripts": {
+    "start": "bun run src/server.ts",
+    "dev": "bun --watch run src/server.ts",
+    "demo": "bun run scripts/demo.ts",
+    "test": "bun test",
+    "test:watch": "bun test --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}

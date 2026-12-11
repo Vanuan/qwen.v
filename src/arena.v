@@ -396,10 +396,16 @@ pub mut:
 pub fn arena_init(mut drv CudaDriver, experts_len u64, hdr_expert_bytes u64,
 	hdr_expert_stride u64) !Arena {
 	// Host RAM check first: a clean failure before any CUDA state exists.
-	avail := host_mem_available()!
-	need := host_ram_need(experts_len)
-	if avail < need {
-		return error('host RAM low: MemAvailable ${avail} < ${need} B (experts + 2 GiB); refusing to swap-thrash')
+	// `--allow-swap` / QWEN4_NO_RAM_GUARD=1 is the explicit opt-in for the
+	// prefix-equivalence gate on a host that is close to the guard boundary.
+	if os.getenv('QWEN4_NO_RAM_GUARD') == '1' {
+		println('WARNING: RAM guard overridden (QWEN4_NO_RAM_GUARD=1); paging may thrash')
+	} else {
+		avail := host_mem_available()!
+		need := host_ram_need(experts_len)
+		if avail < need {
+			return error('host RAM low: MemAvailable ${avail} < ${need} B (experts + 2 GiB); refusing to swap-thrash (use --allow-swap or QWEN4_NO_RAM_GUARD=1 to override)')
+		}
 	}
 
 	quant := if hdr_expert_stride == u64(expert_bytes) {

@@ -12,7 +12,7 @@ CU_SRCS := csrc/kernels_all.cu csrc/gemv_sm61.cu csrc/hc_mix_sm61.cu \
            csrc/qsa_sm61.cu csrc/aux_sm61.cu \
            csrc/common_sm61.cuh csrc/moe_packet.cuh csrc/qwen4_dims.cuh csrc/api.h
 
-.PHONY: all preflight consts kernels gate0 gate0-params cubin driver test-engram bench-gemv clean test-parity-build test-hc-ple test-gdn test-qsa test-moe test-prefill-kernels test-gguf-kernels probe-vram parity determinism check-ckpt pack pack-hf check-hf synthetic-full
+.PHONY: all preflight consts kernels gate0 gate0-params cubin driver test-engram bench-gemv clean test-parity-build test-hc-ple test-gdn test-qsa test-moe test-prefill-kernels test-gguf-kernels probe-vram parity determinism check-ckpt pack pack-hf check-hf synthetic-full tokenizer-bin serve-uds test-uds test-prefix
 
 all: gate0
 
@@ -45,11 +45,18 @@ cubin: src/qwen4_sm61.cubin src/qwen4_sm61.ptx
 $(CSRC_OBJ): csrc/avx2_moe.c csrc/avx2_moe.h csrc/qwen4_dims.cuh csrc/moe_packet.cuh
 	$(CC) -O3 -mavx2 -mfma -mf16c -pthread -std=c11 -Icsrc -c -o $@ csrc/avx2_moe.c
 
-V_SRCS := $(wildcard src/*.v) $(wildcard src/*.h)
+V_SRCS := $(wildcard src/*.v) $(wildcard src/uds/*.v) $(wildcard src/prefix/*.v) $(wildcard src/*.h)
 
 bin/qwen4_gp107: $(V_SRCS) src/qwen4_sm61.cubin src/qwen4_sm61.ptx $(CSRC_OBJ)
 	@mkdir -p bin
 	$(V) -prod -gc none -cc gcc -o $@ src/
+
+# Long-lived harness server: the control threads allocate (JSON framing,
+# detokenization), so this build keeps V's GC. The decode loop itself is still
+# the same zero-allocation forward_token() used by the -gc none gates.
+bin/qwen4_serve: $(V_SRCS) src/qwen4_sm61.cubin src/qwen4_sm61.ptx $(CSRC_OBJ)
+	@mkdir -p bin
+	$(V) -prod -cc gcc -o $@ src/
 
 # Gate G1.1: libcuda.so.1 only, no libcudart, no stubs rpath.
 driver: bin/qwen4_gp107
@@ -152,6 +159,42 @@ determinism: bin/qwen4_gp107
 # Gate G3.1 (host path): O_DIRECT row addressing on a synthetic sparse image.
 test-engram: bin/qwen4_gp107
 	./bin/qwen4_gp107 --test-engram build
+
+# Agentic harness (harness/): binary detokenizer + UDS engine.
+TOKENIZER_JSON ?= $(HOME)/qwen4/tokenizer.json
+HARNESS_SOCKET ?= /tmp/engine.sock
+
+# Prefer the real packed core, then a deliberately small full-dim core, then
+# the synthetic build/full artifact (zero weights: the logits gate will refuse).
+PREFIX_CORE ?= $(firstword $(wildcard $(HOME)/qwen4/qwen4_core.q4e build/prefix/*.q4e build/tiny*.q4e build/tiny/*.q4e) $(CORE_BIN))
+PREFIX_ALLOW_SWAP ?= 0
+# 1 = use the existing bin/qwen4_serve without rebuilding (useful while an
+# unrelated source file is mid-edit). Default is a normal rebuild.
+PREFIX_NO_REBUILD ?= 0
+
+tokenizer-bin:
+	@test -f $(TOKENIZER_JSON) || { echo "need $(TOKENIZER_JSON) (set TOKENIZER_JSON=...)"; exit 2; }
+	$(PY) tools/export_tokenizer.py $(TOKENIZER_JSON) build/tokenizer.bin
+
+serve-uds: bin/qwen4_serve tokenizer-bin
+	@test -f $(CORE_BIN) || { echo "need $(CORE_BIN) (Option 2 repack)"; exit 2; }
+	./bin/qwen4_serve --serve-uds $(CORE_BIN) build/tokenizer.bin 6 $(HARNESS_SOCKET)
+
+test-uds: bin/qwen4_gp107 tokenizer-bin
+	$(V) test src/uds/
+	$(V) test src/prefix/
+	cd harness && bun test
+
+ifeq ($(PREFIX_NO_REBUILD),1)
+test-prefix: tokenizer-bin
+else
+test-prefix: bin/qwen4_serve tokenizer-bin
+endif
+	@test -x bin/qwen4_serve || { echo "need bin/qwen4_serve (or drop PREFIX_NO_REBUILD=1)"; exit 2; }
+	@test -f $(PREFIX_CORE) || { echo "need $(PREFIX_CORE) (or set PREFIX_CORE=...)"; exit 2; }
+	@echo "prefix gate core=$(PREFIX_CORE) allow_swap=$(PREFIX_ALLOW_SWAP) rebuild=$(if $(filter 1,$(PREFIX_NO_REBUILD)),0,1)"
+	@FLAGS=""; if [ "$(PREFIX_ALLOW_SWAP)" = "1" ]; then FLAGS="--allow-swap"; fi; \
+	 QWEN4_PREFIX_SELFTEST=1 ./bin/qwen4_serve --serve-uds $(PREFIX_CORE) build/tokenizer.bin 6 $(HARNESS_SOCKET) $$FLAGS
 
 clean:
 	rm -rf build bin .pytest_cache

@@ -217,6 +217,7 @@ pub mut:
 	ple_pending bool
 	ple_submit_us u64
 	rng         [4]u64
+	prefix      PrefixCache
 
 	// steady-state accounting (reset before the timed loop in cmd_gen)
 	stat_cpu_moe_us    u64
@@ -333,6 +334,7 @@ pub fn model_init(drv &CudaDriver, arena &Arena, engram &EngramIo, has_engram bo
 }
 
 pub fn (mut m Model) destroy() {
+	m.prefix.free()
 	if m.cpu_pool != voidptr(0) {
 		C.avx2_moe_pool_destroy(m.cpu_pool)
 		m.cpu_pool = voidptr(0)

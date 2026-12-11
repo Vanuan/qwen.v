@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QWEN4 // HARNESS</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #050505;
+    --panel: #0b0b0b;
+    --line: #242424;
+    --ink: #f2f2f2;
+    --dim: #8a8a8a;
+    --faint: #4b4b4b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 13px/1.45 var(--mono);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-width: 1180px;
+    margin-inline: auto;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 10px;
+  }
+  h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.22em;
+  }
+  h1 span { color: var(--dim); letter-spacing: 0.1em; }
+  #conn {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    color: var(--dim);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+  }
+  #dot {
+    width: 7px;
+    height: 7px;
+    border: 1px solid var(--faint);
+    border-radius: 50%;
+    background: transparent;
+  }
+  #dot.on { background: var(--ink); border-color: var(--ink); }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(12, 1fr);
+    gap: 12px;
+  }
+  .card {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    padding: 12px 14px;
+    min-width: 0;
+  }
+  .card h2 {
+    margin: 0 0 10px;
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: 0.2em;
+    color: var(--dim);
+    text-transform: uppercase;
+  }
+  .wide { grid-column: span 8; }
+  .side { grid-column: span 4; }
+  .half { grid-column: span 6; }
+  .full { grid-column: span 12; }
+  @media (max-width: 860px) {
+    .wide, .side, .half { grid-column: span 12; }
+  }
+  .row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 0;
+    border-bottom: 1px dotted #171717;
+  }
+  .row:last-child { border-bottom: 0; }
+  .k { color: var(--dim); font-size: 11px; letter-spacing: 0.08em; }
+  .v { font-variant-numeric: tabular-nums; }
+  .big {
+    font-size: 30px;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+  }
+  .unit { color: var(--dim); font-size: 12px; margin-left: 4px; letter-spacing: 0.08em; }
+  .phases {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    border: 1px solid var(--line);
+    color: var(--faint);
+    padding: 2px 7px;
+    font-size: 10px;
+    letter-spacing: 0.16em;
+  }
+  .pill.on {
+    color: var(--bg);
+    background: var(--ink);
+    border-color: var(--ink);
+  }
+  #spark {
+    width: 100%;
+    height: 88px;
+    display: block;
+  }
+  .bar {
+    height: 3px;
+    background: #1b1b1b;
+    margin-top: 6px;
+    overflow: hidden;
+  }
+  .bar > i {
+    display: block;
+    height: 100%;
+    width: 0%;
+    background: var(--ink);
+    transition: width 120ms linear;
+  }
+  .muted { color: var(--dim); }
+  .mono-num { font-variant-numeric: tabular-nums; }
+  footer {
+    color: var(--faint);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    border-top: 1px solid var(--line);
+    padding-top: 8px;
+    flex-wrap: wrap;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <h1>QWEN4 <span>// HARNESS</span></h1>
+    <div id="conn"><i id="dot"></i><span id="connText">CONNECTING</span></div>
+  </header>
+
+  <section class="grid">
+    <article class="card wide">
+      <h2>Decode</h2>
+      <div class="row" style="border:0;padding-top:0">
+        <div>
+          <div class="big" id="tps">0.0<span class="unit">tok/s</span></div>
+          <div class="phases" id="phases">
+            <span class="pill" data-phase="PREFILL">PREFILL</span>
+            <span class="pill" data-phase="THINK">THINK</span>
+            <span class="pill" data-phase="GEN">GEN</span>
+            <span class="pill" data-phase="TOOL">TOOL</span>
+          </div>
+        </div>
+        <div style="text-align:right">
+          <div class="k">TOKENS</div>
+          <div class="v" id="tokens">0</div>
+          <div class="k" style="margin-top:8px">TTFT</div>
+          <div class="v" id="ttft">—</div>
+        </div>
+      </div>
+      <canvas id="spark" aria-label="decode speed sparkline"></canvas>
+    </article>
+
+    <article class="card side">
+      <h2>Engine</h2>
+      <div class="row"><span class="k">MODEL</span><span class="v" id="model">—</span></div>
+      <div class="row"><span class="k">QUANT</span><span class="v" id="quant">—</span></div>
+      <div class="row"><span class="k">CONTEXT</span><span class="v" id="ctx">—</span></div>
+      <div class="row"><span class="k">ELAPSED</span><span class="v" id="elapsed">—</span></div>
+      <div class="row"><span class="k">KV USED</span><span class="v" id="kv">—</span></div>
+      <div class="row"><span class="k">KV HIT</span><span class="v" id="kvhit">—</span></div>
+    </article>
+
+    <article class="card half">
+      <h2>GPU</h2>
+      <div class="row"><span class="k">UTIL</span><span class="v" id="gpuUtil">—</span></div>
+      <div class="bar"><i id="gpuBar"></i></div>
+      <div class="row"><span class="k">VRAM</span><span class="v" id="gpuMem">—</span></div>
+      <div class="bar"><i id="vramBar"></i></div>
+      <div class="row"><span class="k">TEMP</span><span class="v" id="gpuTemp">—</span></div>
+      <div class="row"><span class="k">POWER</span><span class="v" id="gpuPower">—</span></div>
+      <div class="row"><span class="k">CLOCK</span><span class="v" id="gpuClock">—</span></div>
+    </article>
+
+    <article class="card half">
+      <h2>Host</h2>
+      <div class="row"><span class="k">CPU</span><span class="v" id="cpu">—</span></div>
+      <div class="bar"><i id="cpuBar"></i></div>
+      <div class="row"><span class="k">RAM</span><span class="v" id="ram">—</span></div>
+      <div class="bar"><i id="ramBar"></i></div>
+      <div class="row"><span class="k">LOAD 1m</span><span class="v" id="load">—</span></div>
+      <div class="row"><span class="k">REQUESTS</span><span class="v" id="requests">0</span></div>
+      <div class="row"><span class="k">TOTAL TOKENS</span><span class="v" id="totalTokens">0</span></div>
+      <div class="row"><span class="k">ERRORS</span><span class="v" id="errors">0</span></div>
+    </article>
+  </section>
+
+  <footer>
+    <span id="foot">NO TELEMETRY YET</span>
+    <span id="uptime">UPTIME —</span>
+  </footer>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const formatter = new Intl.NumberFormat("en-US");
+  const token = new URLSearchParams(location.search).get("token");
+  const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host +
+    "/ws/telemetry" + (token ? "?token=" + encodeURIComponent(token) : "");
+
+  let socket = null;
+  let retry = 0;
+  let timer = null;
+  let last = null;
+
+  function fmt(value, digits) {
+    if (value === null || value === undefined || Number.isNaN(value)) return "—";
+    return Number(value).toFixed(digits === undefined ? 0 : digits);
+  }
+
+  function setBar(id, pct) {
+    const el = $(id);
+    if (!el) return;
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    el.style.width = clamped.toFixed(1) + "%";
+  }
+
+  function setPhase(phase) {
+    for (const pill of document.querySelectorAll(".pill")) {
+      pill.classList.toggle("on", pill.dataset.phase === phase);
+    }
+  }
+
+  function drawSpark(values) {
+    const canvas = $("spark");
+    const ratio = window.devicePixelRatio || 1;
+    const width = Math.max(1, canvas.clientWidth);
+    const height = Math.max(1, canvas.clientHeight);
+    if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
+      canvas.width = Math.floor(width * ratio);
+      canvas.height = Math.floor(height * ratio);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    ctx.strokeStyle = "#171717";
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      const y = Math.round((height / 4) * i) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+    }
+
+    const series = Array.isArray(values) ? values : [];
+    if (series.length < 2) return;
+
+    const max = Math.max(10, ...series);
+    const step = width / (series.length - 1);
+    const points = series.map((value, index) => {
+      const x = index * step;
+      const y = height - (Math.max(0, value) / max) * (height - 4) - 2;
+      return [x, y];
+    });
+
+    ctx.beginPath();
+    ctx.moveTo(0, height);
+    for (const [x, y] of points) ctx.lineTo(x, y);
+    ctx.lineTo(width, height);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(255,255,255,0.055)";
+    ctx.fill();
+
+    ctx.beginPath();
+    points.forEach(([x, y], index) => {
+      if (index === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#ededed";
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+
+    const [lx, ly] = points[points.length - 1];
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(lx, ly, 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#6f6f6f";
+    ctx.font = "10px ui-monospace, Menlo, monospace";
+    ctx.fillText(Math.round(max) + " tok/s", 6, 11);
+  }
+
+  function render(frame) {
+    last = frame;
+    const engine = frame.engine || {};
+    const session = frame.session || {};
+    const hw = frame.hw || {};
+    const gpu = hw.gpu || null;
+    const host = hw.host || null;
+    const totals = frame.totals || {};
+
+    $("dot").classList.toggle("on", Boolean(engine.connected));
+    $("connText").textContent = engine.connected ? "ENGINE LINKED" : "ENGINE OFFLINE";
+    $("model").textContent = engine.model_id || "—";
+    $("quant").textContent = engine.quant || "—";
+    $("ctx").textContent = engine.max_ctx ? formatter.format(engine.max_ctx) : "—";
+
+    if (session && session.tokens !== undefined) {
+      $("tps").innerHTML = fmt(session.tok_per_s, 1) + '<span class="unit">tok/s</span>';
+      $("tokens").textContent = formatter.format(session.tokens || 0);
+      $("ttft").textContent = session.ttft_ms === null || session.ttft_ms === undefined
+        ? "—" : formatter.format(session.ttft_ms) + " ms";
+      $("elapsed").textContent = session.elapsed_ms === null || session.elapsed_ms === undefined
+        ? "—" : (session.elapsed_ms / 1000).toFixed(2) + " s";
+      $("kv").textContent = session.kv_used === null || session.kv_used === undefined
+        ? "—" : formatter.format(session.kv_used) + " tok";
+      $("kvhit").textContent = session.kv_hit_pct === null || session.kv_hit_pct === undefined
+        ? "—" : Number(session.kv_hit_pct).toFixed(1) + " %";
+      setPhase(session.done && !session.phase ? "GEN" : session.phase || "PREFILL");
+      $("foot").textContent = (session.req_id || "REQUEST") +
+        (session.done ? " // " + (session.finish_reason || "done") : " // streaming");
+    } else {
+      $("tps").innerHTML = '0.0<span class="unit">tok/s</span>';
+      $("tokens").textContent = "0";
+      $("ttft").textContent = "—";
+      $("elapsed").textContent = "—";
+      $("kv").textContent = "—";
+      $("kvhit").textContent = "—";
+      setPhase(null);
+      $("foot").textContent = "IDLE — WAITING FOR A ZED TURN";
+    }
+
+    if (gpu) {
+      $("gpuUtil").textContent = fmt(gpu.util_pct) + " %";
+      setBar("gpuBar", gpu.util_pct);
+      $("gpuMem").textContent = formatter.format(gpu.mem_used_mib) + " / " +
+        formatter.format(gpu.mem_total_mib) + " MiB";
+      setBar("vramBar", gpu.mem_total_mib > 0 ? (gpu.mem_used_mib / gpu.mem_total_mib) * 100 : 0);
+      $("gpuTemp").textContent = fmt(gpu.temp_c) + " °C";
+      $("gpuPower").textContent = fmt(gpu.power_w) + " W";
+      $("gpuClock").textContent = fmt(gpu.clock_mhz) + " MHz";
+    } else {
+      for (const id of ["gpuUtil", "gpuMem", "gpuTemp", "gpuPower", "gpuClock"]) $(id).textContent = "—";
+      setBar("gpuBar", 0);
+      setBar("vramBar", 0);
+    }
+
+    if (host) {
+      $("cpu").textContent = fmt(host.cpu_pct, 1) + " %";
+      setBar("cpuBar", host.cpu_pct);
+      $("ram").textContent = formatter.format(host.mem_used_mib) + " / " +
+        formatter.format(host.mem_total_mib) + " MiB";
+      setBar("ramBar", host.mem_total_mib > 0 ? (host.mem_used_mib / host.mem_total_mib) * 100 : 0);
+      $("load").textContent = Number(host.load1 || 0).toFixed(2);
+    } else {
+      for (const id of ["cpu", "ram", "load"]) $(id).textContent = "—";
+      setBar("cpuBar", 0);
+      setBar("ramBar", 0);
+    }
+
+    $("requests").textContent = formatter.format(totals.requests || 0);
+    $("totalTokens").textContent = formatter.format(totals.tokens || 0);
+    $("errors").textContent = formatter.format(totals.errors || 0);
+    $("uptime").textContent = "UPTIME " + fmt(frame.uptime_s) + " s";
+    drawSpark(frame.spark);
+  }
+
+  function connect() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    try {
+      socket = new WebSocket(wsUrl);
+    } catch {
+      schedule();
+      return;
+    }
+    socket.onopen = () => {
+      retry = 0;
+      $("connText").textContent = "LINKED";
+    };
+    socket.onmessage = (event) => {
+      try {
+        render(JSON.parse(event.data));
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    socket.onclose = () => {
+      socket = null;
+      $("dot").classList.remove("on");
+      $("connText").textContent = "RECONNECTING";
+      schedule();
+    };
+    socket.onerror = () => {
+      try { socket && socket.close(); } catch { /* ignore */ }
+    };
+  }
+
+  function schedule() {
+    if (timer !== null) return;
+    const delay = Math.min(5000, 250 * Math.pow(2, Math.min(retry++, 5)));
+    timer = setTimeout(() => {
+      timer = null;
+      connect();
+    }, delay);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && (socket === null || socket.readyState > 1)) connect();
+  });
+
+  connect();
+  setInterval(() => {
+    if (socket && socket.readyState === 1) {
+      try { socket.send("ping"); } catch { /* ignore */ }
+    }
+  }, 5000);
+})();
+</script>
+</body>
+</html>

@@ -352,7 +352,7 @@ fn kv_name(q4 bool) string {
 // ------------------------------------------------------------------- cli
 
 fn usage() {
-	println('usage: qwen4_gp107 [--plan [free_mib ...]] [--mem-plan [free_mib ...]] [--host-check [quant]] [--probe] [--selftest] [--test-engram [dir]] [--load-check [core]] [--ple-rows <pos> <s0..s7>] [--rng-check [seed]] [--gpu-smoke] [--bench-gemv [iters]] [--gen <core> <ids> <n> [temp] [theta] [stop]] [--prefill <core> <ids> <n> [temp] [theta] [stop]] [--serve [core] [threads]] [--bench-pcie [n]] [--profile-stages <core> <ids> <n> [temp]] [--version]')
+	print('usage: qwen4_gp107 [--plan [free_mib ...]] [--mem-plan [free_mib ...]] [--host-check [quant]] [--probe] [--selftest] [--test-engram [dir]] [--load-check [core]] [--ple-rows <pos> <s0..s7>] [--rng-check [seed]] [--gpu-smoke] [--bench-gemv [iters]] [--gen <core> <ids> <n> [temp] [theta] [stop]] [--prefill <core> <ids> <n> [temp] [theta] [stop]] [--serve [core] [threads]] [--serve-uds [core] [tokenizer.bin] [threads] [socket]] [--uds-echo [socket] [tokenizer.bin]] [--allow-swap] [--bench-pcie [n]] [--profile-stages <core> <ids> <n> [temp]] [--version]')
 }
 
 fn cmd_plan(rest []string) {
@@ -468,7 +468,11 @@ fn cmd_selftest() {
 }
 
 fn main() {
-	args := os.args
+	mut args := os.args.clone()
+	if args.contains('--allow-swap') {
+		os.setenv('QWEN4_NO_RAM_GUARD', '1', true)
+		args = args.filter(it != '--allow-swap')
+	}
 	if args.len < 2 {
 		usage()
 		exit(2)
@@ -488,6 +492,8 @@ fn main() {
 		'--gen' { cmd_gen(args[2..]) }
 		'--prefill' { cmd_prefill(args[2..]) }
 		'--serve' { cmd_serve(args[2..]) }
+		'--serve-uds' { cmd_serve_uds(args[2..]) }
+		'--uds-echo' { cmd_uds_echo(args[2..]) }
 		'--profile-stages' { cmd_profile_stages(args[2..]) }
 		'--bench-pcie' { cmd_bench_pcie(args[2..]) }
 		'--gguf-check' { cmd_gguf_check(args[2..]) }
