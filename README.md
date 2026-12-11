@@ -71,14 +71,64 @@ python3 tools/chat.py --gguf --core model.gguf --engram ngram.gguf
 
 ## Run
 
+The engine must be running before the gateway can serve completions. It loads the weights,
+keeps them resident, and listens on a Unix socket.
+
+Build the engine and the detokenizer sidecar once:
+
 ```sh
-make preflight
-make gate0
-cd harness && bun install && bun run start
+make bin/qwen4_serve
+make tokenizer-bin        # $HOME/qwen4/tokenizer.json -> build/tokenizer.bin
 ```
 
-Real engine: build with `make driver`, serve with `--serve-uds`, then `bun run start` from
-`harness/`. See `harness/README.md`.
+Start the engine in the first terminal. `READY` means the weights are loaded:
+
+```sh
+./bin/qwen4_serve --serve-uds \
+  "$HOME/qwen4/qwen4_core.q4e" \
+  build/tokenizer.bin \
+  6 /tmp/engine.sock
+```
+
+Expected startup lines:
+
+```text
+arena: ctx=8192 kv=Q8_0 fixed=1448.6 MiB
+READY uds=/tmp/engine.sock tokenizer=build/tokenizer.bin engram=true
+```
+
+Add `--allow-swap` only if the `experts + 2 GiB` RAM guard refuses to start.
+
+Start the gateway in a second terminal:
+
+```sh
+cd harness
+bun install
+QWEN4_TOKENIZER="$HOME/qwen4/tokenizer.json" bun run start
+```
+
+Then:
+
+- HUD: `http://127.0.0.1:8000/hud`
+- OpenAI base URL: `http://127.0.0.1:8000/v1`
+- Model id: `qwen4-35b-a3b`
+
+The gateway returns `503` until the engine socket is connected.
+
+### Start the engine from the HUD
+
+The gateway can spawn and own the engine. Start only the gateway:
+
+```sh
+cd harness
+QWEN4_CORE="$HOME/qwen4/qwen4_core.q4e" \
+QWEN4_TOKENIZER_BIN="$PWD/../build/tokenizer.bin" \
+QWEN4_TOKENIZER="$HOME/qwen4/tokenizer.json" \
+  bun run start
+```
+
+Open the HUD and use the **Engine Control** card, or `POST /control/engine/start`.
+Set `QWEN4_CONTROL=0` to disable this.
 
 ## Status
 
