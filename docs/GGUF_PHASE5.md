@@ -69,3 +69,51 @@ The coalesced warp-cooperative rewrites for the still-~45-50 GB/s types
 dispatch geometry were profiled here but left for a follow-up; they are the next
 ~8-10 ms/token on the GPU. `moe_cpu` (~48 ms warm) is the decode bottleneck, not
 the GPU.
+
+## Phase 5a-2 — IQ4_XS shuffle LUT, Q6_K occupancy, parity fixture fix
+
+**IQ4_XS (195.5 MiB).** Two changes: (1) vectorised the 16-byte `qs` sub-block
+read into four `uint32` loads (was 32 scalar byte loads); (2) replaced the
+`__device__` `k_iq4nl[16]` memory lookups with a **warp-register shuffle LUT**
+(`qlut = k_iq4nl[lane & 15]`; lookup = `__shfl_sync(0xFFFFFFFF, qlut, nibble, 16)`).
+The outer loop is warp-uniform and inactive lanes still run the shuffle and mask
+only the final accumulate, so the collective stays converged for `nb32 < 32`
+(e.g. the `n_in=256` load-dispatch test) — a naive shuffle broke there.
+**~28 → ~60 GB/s** on every IQ4_XS tensor.
+
+**Q6_K (457.0 MiB).** Rewrote 7 rows/warp → **4 rows/warp** with
+`__launch_bounds__(256,4)`, dropping register count **96 → 64** (0 spill) and
+doubling SM occupancy (25% → 50%). `lm_head` 48.5 → 56.2 GB/s.
+
+**Parity fixture.** `IQ4_XS` case moved from `pad=1` (odd; the vectorised load
+needs 2-byte alignment, as do the other K-quants) to `pad=2`. The `gpu_parity`
+`[gguf bench]` now fills weights with a random LCG stream instead of `0x11`, so
+its bandwidth numbers reflect real (data-dependent) nibble indices.
+
+Updated `--gguf-bench` on the real shard:
+
+| Signature | MiB | before (5a) GB/s | after GB/s | before ms | after ms |
+|---|---|---|---|---|---|
+| Q6_K `[248320,2048]` | 397.9 | 48.5 | 56.2 | 8.33 | 7.42 |
+| Q8_0 `[8192,260]` | 172.7 | 43.9 | 43.3 | 4.12 | 4.18 |
+| Q8_0 `[256,8192]` | 170.0 | 72.5 | 71.8 | 2.49 | 2.48 |
+| Q5_K `[2048,12288]` | 231.0 | 47.5 | 48.4 | 5.10 | 5.00 |
+| IQ4_XS `[2048,12288]` | 127.5 | 27.7 | **59.9** | 4.67 | **2.23** |
+| Q6_K `[4096,2048]` | 59.1 | 47.2 | 48.6 | 1.31 | 1.27 |
+| IQ4_XS `[2048,8192]` | 51.0 | 25.6 | **60.2** | 1.93 | **0.89** |
+| IQ4_XS `[4096,2048]` | 17.0 | 11.4 | **58.7** | 0.70 | **0.30** |
+| **TOTAL** | 1822 | 47.3 (40.4 ms) | **54.2 (35.2 ms)** | | |
+
+Real `--gguf-profile` (warm): `gdn 17.4→14.7`, `qsa 5.5→4.5`, `head 7.6→7.4`,
+`hc 9.5→9.4`; warm tok/s **~11.0 → ~11.7**. Token stream unchanged vs Phase 4b
+(`126,234,…`), repeats deterministic. Registers (0 spills): Q8_0 61, IQ4_XS 64,
+Q6_K 64, Q5_K 64, Q4_K 56, BF16 48, F32 46.
+
+**Q5_K / Q4_K not rewritten.** After Q6_K's occupancy doubling moved `lm_head`
+by only ~2% and Q8_0 (simplest decode) tops out at ~68 GB/s, the measurements show
+these K-quants are **decode-ALU-bound, not coalescing/occupancy-bound** (Q5_K's
+richer `qh` decode runs slower than Q4_K's, and both already issue coalesced
+`uint32` loads). The 8-lane/super-block geometry change does not reduce decode
+alu, so it is very unlikely to reach the 75 GB/s target; it was left out rather
+than landed unverified. A real win here needs cheaper per-weight decode
+(e.g. precomputed shared-memory dequant tables), which is a follow-up.

@@ -277,18 +277,17 @@ __device__ __forceinline__ int q6_w4(const uint8_t *ql, const uint8_t *qh, int e
     return (int)(((t | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 2)
+extern "C" __global__ void __launch_bounds__(256, 4)
 qwen4_gemv_gguf_q6_k(const uint8_t *__restrict__ w, const int8_t *__restrict__ q8,
                      const float *__restrict__ d8, int n_in, int n_out,
                      float *__restrict__ y) {
     const int nb32 = n_in >> 5, nbK = n_in >> 8;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 7;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 4;
     const size_t rowb = (size_t)nbK * 210;
     const bool v0 = r0 < n_out, v1 = r0 + 1 < n_out, v2 = r0 + 2 < n_out,
-               v3 = r0 + 3 < n_out, v4 = r0 + 4 < n_out, v5 = r0 + 5 < n_out,
-               v6 = r0 + 6 < n_out;
-    float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0;
+               v3 = r0 + 3 < n_out;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     for (int ab = lane; ab < nb32; ab += 32) {
         const int8_t *xb = q8 + ((size_t)ab << 5);
         const float xd = __ldg(d8 + ab);
@@ -313,21 +312,14 @@ qwen4_gemv_gguf_q6_k(const uint8_t *__restrict__ w, const int8_t *__restrict__ q
         Q6K_ROW(1, a1)
         Q6K_ROW(2, a2)
         Q6K_ROW(3, a3)
-        Q6K_ROW(4, a4)
-        Q6K_ROW(5, a5)
-        Q6K_ROW(6, a6)
 #undef Q6K_ROW
     }
     a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
-    a4 = warp_sum(a4); a5 = warp_sum(a5); a6 = warp_sum(a6);
     if (lane == 0) {
         if (v0) y[r0 + 0] = a0;
         if (v1) y[r0 + 1] = a1;
         if (v2) y[r0 + 2] = a2;
         if (v3) y[r0 + 3] = a3;
-        if (v4) y[r0 + 4] = a4;
-        if (v5) y[r0 + 5] = a5;
-        if (v6) y[r0 + 6] = a6;
     }
 }
 
@@ -348,10 +340,18 @@ qwen4_gemv_gguf_iq4_xs(const uint8_t *__restrict__ w, const int8_t *__restrict__
     const bool v0 = r0 < n_out, v1 = r0 + 1 < n_out, v2 = r0 + 2 < n_out,
                v3 = r0 + 3 < n_out;
     float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-    for (int ab = lane; ab < nb32; ab += 32) {
-        const int8_t *xs = q8 + ((size_t)ab << 5);
-        const float xd = __ldg(d8 + ab);
-        const int bk = ab >> 3, s = ab & 7;
+    // Warp-shuffle LUT: lane j holds k_iq4nl[j & 15]. The outer loop is
+    // warp-uniform and inactive lanes still run the shuffle (their result is
+    // masked at the end), so the collective stays converged even when nb32 < 32.
+    const int qlut = k_iq4nl[lane & 15];
+    const int iters = (nb32 + 31) >> 5;
+    for (int it = 0; it < iters; ++it) {
+        const int ab = lane + (it << 5);
+        const bool act = ab < nb32;
+        const int abv = act ? ab : 0;
+        const int8_t *xs = q8 + ((size_t)abv << 5);
+        const float xd = __ldg(d8 + abv);
+        const int bk = abv >> 3, s = abv & 7;
         const size_t off = (size_t)bk * 136;
 #define IQ4_ROW(ROW, ACC)                                                      \
         if (v##ROW) {                                                          \
@@ -360,22 +360,26 @@ qwen4_gemv_gguf_iq4_xs(const uint8_t *__restrict__ w, const int8_t *__restrict__
             const uint8_t *sl = blk + 4, *qs = blk + 8 + s * 16;               \
             const int lo = (s & 1) ? ((sl[s >> 1] >> 4) & 0xF) : (sl[s >> 1] & 0xF); \
             const int scv = (lo | (((int)((sh >> (2 * s)) & 3)) << 4)) - 32;   \
+            const uint32_t w0 = ld4_u16(qs), w1 = ld4_u16(qs + 4);             \
+            const uint32_t w2 = ld4_u16(qs + 8), w3 = ld4_u16(qs + 12);        \
+            const uint32_t wd[4] = {w0, w1, w2, w3};                           \
             int dot = 0;                                                       \
             _Pragma("unroll")                                                  \
             for (int t = 0; t < 8; ++t) {                                      \
-                const int nibl = (t & 4) ? 1 : 0;                              \
-                const int kb = (t & 3) * 4;                                    \
+                const uint32_t word = wd[t & 3];                               \
+                const int shift = (t & 4) ? 4 : 0;                             \
                 int wv = 0;                                                    \
                 _Pragma("unroll")                                              \
                 for (int k = 0; k < 4; ++k) {                                  \
-                    const int byte = qs[kb + k];                               \
-                    const int q4 = nibl ? ((byte >> 4) & 0xF) : (byte & 0xF);  \
-                    wv |= ((int)k_iq4nl[q4] & 0xFF) << (8 * k);                \
+                    const int q4 = (int)((word >> (8 * k + shift)) & 0xF);     \
+                    const int v = __shfl_sync(0xffffffffu, qlut, q4, 16);      \
+                    wv |= (v & 0xFF) << (8 * k);                               \
                 }                                                              \
                 dot += dp4(xs + t * 4, wv);                                    \
             }                                                                  \
-            (ACC) += h2f_u16((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)) *     \
-                     (float)scv * xd * (float)dot;                             \
+            if (act)                                                           \
+                (ACC) += h2f_u16((uint16_t)blk[0] | ((uint16_t)blk[1] << 8)) *  \
+                         (float)scv * xd * (float)dot;                         \
         }
         IQ4_ROW(0, a0)
         IQ4_ROW(1, a1)

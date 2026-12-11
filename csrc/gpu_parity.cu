@@ -1068,7 +1068,7 @@ static int ggufk(const char *path) {
         CK(cudaMalloc(&dy, (size_t)n_out * 4));
         CK(cudaMemcpy(dx, xsrc, (size_t)n_in * 4, cudaMemcpyHostToDevice));
         const int grid = (n_out + 31) / 32;
-        const int grid6 = (n_out + 55) / 56;  // Q6_K: 7 rows/warp
+        const int grid6 = (n_out + 31) / 32;  // Q6_K: 4 rows/warp
         if (has_q8) {
             const int nb = n_in / 32;
             CK(cudaMalloc(&dq8, n_in));
@@ -1161,14 +1161,27 @@ static void gguf_bench() {
         const int ts = (c.type == 8) ? 34 : (c.type == 13) ? 176 : (c.type == 14) ? 210 : 136;
         const size_t bytes = (size_t)c.n_out * (c.n_in / be) * ts;
         void *dW; int8_t *dq8; float *dd8, *ds8, *dy;
-        CK(cudaMalloc(&dW, bytes)); CK(cudaMemset(dW, 0x11, bytes));
+        CK(cudaMalloc(&dW, bytes));
+        // Random (data-dependent) weight bytes so IQ4_XS nibble indices vary like
+        // real weights - a uniform 0x11 fill hid the __constant__-LUT
+        // serialisation and over-reported bandwidth.
+        {
+            unsigned char *hW = (unsigned char *)malloc(bytes);
+            unsigned s = 0x12345u;
+            for (size_t i = 0; i < bytes; ++i) {
+                s = s * 1664525u + 1013904223u;
+                hW[i] = (unsigned char)(s >> 24);
+            }
+            CK(cudaMemcpy(dW, hW, bytes, cudaMemcpyHostToDevice));
+            free(hW);
+        }
         CK(cudaMalloc(&dq8, c.n_in)); CK(cudaMalloc(&dd8, (c.n_in / 32) * 4));
         CK(cudaMalloc(&ds8, (c.n_in / 32) * 4)); CK(cudaMalloc(&dy, (size_t)c.n_out * 4));
         CK(cudaMemset(dq8, 0x01, c.n_in));
         CK(cudaMemset(dd8, 0, (c.n_in / 32) * 4));
         CK(cudaMemset(ds8, 0, (c.n_in / 32) * 4));
         const int grid = (c.n_out + 31) / 32;
-        const int grid6 = (c.n_out + 55) / 56;
+        const int grid6 = (c.n_out + 31) / 32;
         double best = 1e30;
         for (int rep = 0; rep < 5; ++rep) {
             CK(cudaEventRecord(e0, 0));

@@ -317,7 +317,7 @@ fn gguf_stream_transform(drv &CudaDriver, path string, t &GgufTensor, dst u64, s
 // Q8_1 (x_q8 int8, d8 scale, s8 = d8*sum) ; F32/BF16 use x_f32 directly.
 pub fn gguf_gemv(drv &CudaDriver, kt &KernelTable, t &GpuTensor, x_f32 u64,
 	x_q8 u64, d8 u64, s8 u64, y u64, stream voidptr) ! {
-	rows := if t.gtype == .q6_k { 56 } else { 32 }
+	rows := 32
 	gx := u32((t.n_out + rows - 1) / rows)
 	b := u32(256)
 	nin := i32(t.n_in)
