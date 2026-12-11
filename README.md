@@ -6,6 +6,11 @@ The engine is written in V against the raw CUDA Driver API. The gateway is Bun a
 OpenAI-compatible HTTP/SSE API. A single-page HUD shows engine and host telemetry; the chat
 client is external (for example, Zed over MCP).
 
+![qwen.v HUD during a live Zed turn](docs/hud.png)
+
+*Live Zed turn on the XPS 15: 32k context, Q3_K experts, 8.5 tok/s decode, engine linked on
+`/tmp/engine.sock`.*
+
 ## Hardware
 
 | Component | Spec | Used for |
