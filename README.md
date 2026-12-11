@@ -1,28 +1,41 @@
 # qwen.v
 
-Qwen4-35B-A3B running locally on a decade-old Dell XPS 15. No cloud, no PyTorch, no chat app.
+Local inference for Qwen4-35B-A3B on a Dell XPS 15: GTX 1050 Ti Max-Q (4 GB) and Core i7-8750H.
 
-**Hardware:** GTX 1050 Ti Max-Q (4 GB, GP107) · Intel i7-8750H (6C/12T) · 30 GB DDR4 · NVMe.
+The engine is written in V against the raw CUDA Driver API. The gateway is Bun and exposes an
+OpenAI-compatible HTTP/SSE API. A single-page HUD shows engine and host telemetry; the chat
+client is external (for example, Zed over MCP).
+
+## Hardware
+
+| Component | Spec | Used for |
+| --- | --- | --- |
+| GPU | GTX 1050 Ti Max-Q, 4 GB, GP107, `sm_61` | dense weights, KV cache, recurrent state |
+| CPU | Intel Core i7-8750H, 6C/12T, AVX2 | all routed experts |
+| RAM | 30 GB DDR4 | expert pool |
+| Storage | NVMe SSD | Engram table |
+
+## Numbers
 
 | Metric | Value |
 | --- | --- |
-| Model | Qwen4-35B-A3B · 56.8B stored · ~3B active |
-| VRAM | 1,448.6 MiB @ 8k context, Q8 KV |
-| Decode | 9.7 tok/s sustained · 12.7 tok/s burst |
+| Model | Qwen4-35B-A3B, 56.8B stored, ~3B active |
+| VRAM at 8k/Q8 | 1,448.6 MiB |
+| Decode | 9.7 tok/s sustained, 12.7 tok/s burst |
 | GPU GEMV | 93.8 GB/s |
-| CPU experts | 16.18 GB/s · 35 ms/token |
-| Engine deps | `libcuda.so.1` only |
-| Tests | 102 engine · 46 harness |
+| CPU experts | 16.18 GB/s, 35 ms/token on 6 threads |
+| Engine dependencies | `libcuda.so.1` |
+| Tests | 102 engine, 46 harness |
 
-## Architecture
+## Design
 
-- **GPU** — dense spine, shared experts, LM head, KV cache, recurrent state.
-- **CPU** — all 10,240 routed experts, every token, no cache.
-- **NVMe** — 20.5B Engram table via `O_DIRECT` + `io_uring`.
-- **Gateway** — Bun, OpenAI-compatible `/v1/chat/completions`, streaming reasoning and tool calls.
-- **HUD** — 10 Hz telemetry, not a chat app.
+- The GPU holds the dense spine, shared experts, LM head, KV cache, and recurrent state.
+- The CPU runs all 10,240 routed experts every token. There is no expert cache.
+- The 20.5B Engram table is read from NVMe with `O_DIRECT` and `io_uring`.
+- GPU-to-CPU dispatch is a 2,624-byte packet per layer. The return path is one 8 KiB delta per layer.
 
-GPU↔CPU transfer is a 2,624-byte packet per layer out, one 8 KiB delta per layer back.
+Inference does not link `libcudart`, `libcublas`, or PyTorch. PyTorch is used only by the offline
+FP32 parity oracle, not by the running engine.
 
 ## Run
 
@@ -32,8 +45,8 @@ make gate0
 cd harness && bun install && bun run demo
 ```
 
-Real engine: build with `make driver`, serve with `--serve-uds`, then `bun run start`.
-See `harness/README.md`.
+Real engine: build with `make driver`, serve with `--serve-uds`, then `bun run start` from
+`harness/`. See `harness/README.md`.
 
 ## Status
 
