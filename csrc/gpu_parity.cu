@@ -1024,6 +1024,7 @@ static const char *gguf_tname(uint32_t t) {
     switch (t) {
         case 0: return "F32"; case 8: return "Q8_0"; case 12: return "Q4_K";
         case 13: return "Q5_K"; case 14: return "Q6_K"; case 23: return "IQ4_XS";
+        case 21: return "IQ3_S";
         case 30: return "BF16"; default: return "?";
     }
 }
@@ -1091,6 +1092,8 @@ static int ggufk(const char *path) {
             qwen4_gemv_gguf_q6_k<<<grid6, 256>>>(dw, dq8, dd8, n_in, n_out, dy);
         } else if (type == 23) { // IQ4_XS
             qwen4_gemv_gguf_iq4_xs<<<grid, 256>>>(dw, dq8, dd8, n_in, n_out, dy);
+        } else if (type == 21) { // IQ3_S
+            qwen4_gemv_gguf_iq3_s<<<grid, 256>>>(dw, dq8, dd8, n_in, n_out, dy);
         } else if (type == 0) {  // F32
             qwen4_gemv_gguf_f32<<<grid, 256>>>(reinterpret_cast<const float *>(dw), dx, n_in, n_out, dy);
         } else if (type == 30) { // BF16
@@ -1152,13 +1155,14 @@ static void gguf_bench() {
         {8, 2048, 123392, "Q8_0"},     // ~256 MiB
         {13, 2048, 190650, "Q5_K"},    // ~256 MiB
         {23, 2048, 246723, "IQ4_XS"},  // ~256 MiB
+        {21, 2048, 240000, "IQ3_S"},   // ~210 MiB
     };
     printf("[gguf bench]\n");
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     for (auto &c : cases) {
         const int be = (c.type == 8) ? 32 : 256;
-        const int ts = (c.type == 8) ? 34 : (c.type == 13) ? 176 : (c.type == 14) ? 210 : 136;
+        const int ts = (c.type == 8) ? 34 : (c.type == 13) ? 176 : (c.type == 14) ? 210 : (c.type == 21) ? 110 : 136;
         const size_t bytes = (size_t)c.n_out * (c.n_in / be) * ts;
         void *dW; int8_t *dq8; float *dd8, *ds8, *dy;
         CK(cudaMalloc(&dW, bytes));
@@ -1189,6 +1193,7 @@ static void gguf_bench() {
                 if (c.type == 8) qwen4_gemv_gguf_q8_0<<<grid, 256>>>((uint8_t *)dW, dq8, dd8, c.n_in, c.n_out, dy);
                 else if (c.type == 13) qwen4_gemv_gguf_q5_k<<<grid, 256>>>((uint8_t *)dW, dq8, dd8, ds8, c.n_in, c.n_out, dy);
                 else if (c.type == 14) qwen4_gemv_gguf_q6_k<<<grid6, 256>>>((uint8_t *)dW, dq8, dd8, c.n_in, c.n_out, dy);
+                else if (c.type == 21) qwen4_gemv_gguf_iq3_s<<<grid, 256>>>((uint8_t *)dW, dq8, dd8, c.n_in, c.n_out, dy);
                 else qwen4_gemv_gguf_iq4_xs<<<grid, 256>>>((uint8_t *)dW, dq8, dd8, c.n_in, c.n_out, dy);
             }
             CK(cudaEventRecord(e1, 0));

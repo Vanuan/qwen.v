@@ -20,6 +20,7 @@
 
 #include "common_sm61.cuh"
 #include "api.h"
+#include "iq3s_gpu.h"
 
 namespace {
 
@@ -386,6 +387,70 @@ qwen4_gemv_gguf_iq4_xs(const uint8_t *__restrict__ w, const int8_t *__restrict__
         IQ4_ROW(2, a2)
         IQ4_ROW(3, a3)
 #undef IQ4_ROW
+    }
+    a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
+    if (lane == 0) {
+        if (v0) y[r0 + 0] = a0;
+        if (v1) y[r0 + 1] = a1;
+        if (v2) y[r0 + 2] = a2;
+        if (v3) y[r0 + 3] = a3;
+    }
+}
+
+// ------------------------------------------------------------------ IQ3_S
+//
+// 110 B / 256 wts: d | qs[64] | qh[8] | signs[32] | scales[4].
+// Per 32-weight sub-block c (0..7): idx_j = qs[8c+j] | ((qh[c]>>j & 1)<<8) for
+// j=0..7; each iq3s_grid idx packs 4 unsigned weights (1..15); signs[4c..4c+3]
+// hold 32 sign bits; scale = 1 + 2*((scales[c>>1] >> (4*(c&1))) & 0xF). The sign
+// is applied to the Q8_1 activation (as the AVX2 dot1_iq3_s does) so the uint8
+// grid stays the unsigned operand of __dp4a.
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_gemv_gguf_iq3_s(const uint8_t *__restrict__ w, const int8_t *__restrict__ q8,
+                      const float *__restrict__ d8, int n_in, int n_out,
+                      float *__restrict__ y) {
+    const int nb32 = n_in >> 5, nbK = n_in >> 8;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 4;
+    const size_t rowb = (size_t)nbK * 110;
+    const bool v0 = r0 < n_out, v1 = r0 + 1 < n_out, v2 = r0 + 2 < n_out,
+               v3 = r0 + 3 < n_out;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    for (int ab = lane; ab < nb32; ab += 32) {
+        const int k = ab >> 3, c = ab & 7;
+        const size_t off = (size_t)k * 110;
+        const int8_t *xb = q8 + ((size_t)ab << 5);
+        const float xd = __ldg(d8 + ab);
+#define IQ3S_ROW(ROW, ACC)                                                     \
+        if (v##ROW) {                                                          \
+            const uint8_t *b = w + (size_t)(r0 + ROW) * rowb + off;            \
+            const uint8_t *qs = b + 2, *qh = b + 66, *sgn = b + 74, *scb = b + 106; \
+            const uint32_t shb = qh[c];                                        \
+            const uint32_t sgnw = (uint32_t)sgn[4*c] | ((uint32_t)sgn[4*c+1] << 8) | \
+                                  ((uint32_t)sgn[4*c+2] << 16) | ((uint32_t)sgn[4*c+3] << 24); \
+            int dot = 0;                                                       \
+            _Pragma("unroll")                                                  \
+            for (int j = 0; j < 8; ++j) {                                      \
+                const int idx = (int)qs[8*c + j] | (int)(((shb >> j) & 1u) << 8); \
+                const uint32_t gw = __ldg(reinterpret_cast<const uint32_t *>(&g_iq3s_grid[idx][0])); \
+                const uint32_t qw = *reinterpret_cast<const uint32_t *>(xb + 4*j); \
+                const uint32_t sb = (sgnw >> (4*j)) & 0xFu;                    \
+                const uint32_t m = ((sb & 1u) * 0xFFu) | (((sb >> 1) & 1u) * 0xFFu << 8) | \
+                                   (((sb >> 2) & 1u) * 0xFFu << 16) | (((sb >> 3) & 1u) * 0xFFu << 24); \
+                const uint32_t qneg = __vsub4(0u, qw);                         \
+                const uint32_t qs2 = (qw & ~m) | (qneg & m);                   \
+                dot = __dp4a((int)gw, (int)qs2, dot);                          \
+            }                                                                  \
+            const int scv = 1 + 2 * ((scb[c >> 1] >> (4 * (c & 1))) & 0xF);    \
+            (ACC) += h2f_u16((uint16_t)b[0] | ((uint16_t)b[1] << 8)) *         \
+                     (float)scv * xd * (float)dot;                             \
+        }
+        IQ3S_ROW(0, a0)
+        IQ3S_ROW(1, a1)
+        IQ3S_ROW(2, a2)
+        IQ3S_ROW(3, a3)
+#undef IQ3S_ROW
     }
     a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
     if (lane == 0) {

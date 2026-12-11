@@ -117,3 +117,33 @@ richer `qh` decode runs slower than Q4_K's, and both already issue coalesced
 alu, so it is very unlikely to reach the 75 GB/s target; it was left out rather
 than landed unverified. A real win here needs cheaper per-weight decode
 (e.g. precomputed shared-memory dequant tables), which is a follow-up.
+
+## Phase 5b (part 1) — IQ3_S GPU kernel + routed-expert audit
+
+**Audit (`build/ref/shard1.json.tensors`).** Of the 40 routed layers, **17 have all three
+projections IQ3_S** (gate+up+down), 14 are partial-IQ3_S (mostly `down`-only; `blk.35`
+is gate+up only), 9 have no IQ3_S. Per-expert size (110 B / 256 wts) is **0.4297 MiB
+per projection, 1.289 MiB** for a full 3-projection expert. The `rco-allocation.txt`
+manifest is a per-tensor type allocation, not a router-frequency trace, so a hot-expert
+pin order needs a runtime trace.
+
+**New kernel `qwen4_gemv_gguf_iq3_s`** (`csrc/gguf_sm61.cu`): consumes untouched IQ3_S
+blocks (`d | qs[64] | qh[8] | signs[32] | scales[4]` = 110 B) + Q8_1 activations. The
+512-entry `iq3s_grid` lives in `__device__` memory (`csrc/iq3s_gpu.h`), not
+`__constant__`, to avoid the data-dependent-index serialization seen with `k_iq4nl`.
+Signs are applied to the Q8_1 activation bytes (`__vsub4` per-4-byte negation) so the
+unsigned grid stays the unsigned dp4a operand, matching AVX2 `dot1_iq3_s`.
+
+- `gpu_parity ggufk`: `IQ3_S [512,2048]` and `[2048,512]` both **`cos = 1.0000000`**
+  (random weights, `pad=2` non-4-aligned).
+- `cuobjdump -res-usage`: **59 regs, 0 spills / 0 local**.
+- Isolated bandwidth ~**31 GB/s** — honest note: below the 50-65 target because the
+  IQ3_S decode (9-bit index build + grid gather + per-4-byte sign mask + dp4a) is
+  decode-ALU-bound on GP107, like the other K/IQ types.
+
+**Not yet wired (remaining Phase 5b).** The static hot-expert VRAM pinning itself — the
+`GgufModel` pin slab, `--gguf-pin-mb`, the GPU-pinned-expert path (gate/up→SiLU→q8_1→down
+→weighted add) running concurrently with the CPU `avx2` misses, and the closed-loop
+cos/pin-MB/tok-s report — was **not landed in this increment**. The kernel above is the
+verified prerequisite. Measured ceiling: at `--ctx 4096` the Arena-v2 slab leaves
+~1,100–1,200 MiB (≈ 900 full IQ3_S experts), at `--ctx 32768` ~800–900 MiB (≈ 700).

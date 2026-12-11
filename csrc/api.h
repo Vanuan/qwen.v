@@ -215,6 +215,9 @@ QW4_KERNEL void qwen4_gemv_gguf_q6_k(const uint8_t *w, const int8_t *q8,
 QW4_KERNEL void qwen4_gemv_gguf_iq4_xs(const uint8_t *w, const int8_t *q8,
                                        const float *d8, int n_in, int n_out,
                                        float *y);
+QW4_KERNEL void qwen4_gemv_gguf_iq3_s(const uint8_t *w, const int8_t *q8,
+                                      const float *d8, int n_in, int n_out,
+                                      float *y);
 QW4_KERNEL void qwen4_gemv_gguf_f32(const float *w, const float *x, int n_in,
                                     int n_out, float *y);
 QW4_KERNEL void qwen4_gemv_gguf_bf16(const uint16_t *w, const float *x,

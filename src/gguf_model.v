@@ -61,7 +61,7 @@ pub fn (t GgmlType) id() u32 {
 // The 7 GPU core types (see Phase 0). Routed-expert IQ types are CPU-only in v1.
 pub fn (t GgmlType) is_gpu() bool {
 	return match t {
-		.f32, .bf16, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs { true }
+		.f32, .bf16, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs, .iq3_s { true }
 		else { false }
 	}
 }
@@ -349,6 +349,10 @@ pub fn gguf_gemv(drv &CudaDriver, kt &KernelTable, t &GpuTensor, x_f32 u64,
 		}
 		.iq4_xs {
 			kt.qwen4_gemv_gguf_iq4_xs(drv, gx, 1, 1, b, 1, 1, 0, stream, t.d_ptr, x_q8,
+				d8, nin, nout, y)!
+		}
+		.iq3_s {
+			kt.qwen4_gemv_gguf_iq3_s(drv, gx, 1, 1, b, 1, 1, 0, stream, t.d_ptr, x_q8,
 				d8, nin, nout, y)!
 		}
 		else {

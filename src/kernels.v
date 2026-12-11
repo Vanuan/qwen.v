@@ -43,6 +43,7 @@ pub mut:
 	fn_qwen4_gemv_gguf_q5_k voidptr
 	fn_qwen4_gemv_gguf_q6_k voidptr
 	fn_qwen4_gemv_gguf_iq4_xs voidptr
+	fn_qwen4_gemv_gguf_iq3_s voidptr
 	fn_qwen4_gemv_gguf_f32 voidptr
 	fn_qwen4_gemv_gguf_bf16 voidptr
 	fn_qwen4_qsa_deinterleave_qg voidptr
@@ -98,6 +99,7 @@ pub fn (mut kt KernelTable) resolve(drv &CudaDriver) ! {
 	kt.fn_qwen4_gemv_gguf_q5_k = drv.get_func('qwen4_gemv_gguf_q5_k')!
 	kt.fn_qwen4_gemv_gguf_q6_k = drv.get_func('qwen4_gemv_gguf_q6_k')!
 	kt.fn_qwen4_gemv_gguf_iq4_xs = drv.get_func('qwen4_gemv_gguf_iq4_xs')!
+	kt.fn_qwen4_gemv_gguf_iq3_s = drv.get_func('qwen4_gemv_gguf_iq3_s')!
 	kt.fn_qwen4_gemv_gguf_f32 = drv.get_func('qwen4_gemv_gguf_f32')!
 	kt.fn_qwen4_gemv_gguf_bf16 = drv.get_func('qwen4_gemv_gguf_bf16')!
 	kt.fn_qwen4_qsa_deinterleave_qg = drv.get_func('qwen4_qsa_deinterleave_qg')!
@@ -845,6 +847,26 @@ pub fn (kt &KernelTable) qwen4_gemv_gguf_iq4_xs(drv &CudaDriver, gx u32, gy u32,
 		kernel_params[5] = voidptr(&a5)
 	}
 	drv.launch_kernel(kt.fn_qwen4_gemv_gguf_iq4_xs, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
+// qwen4_gemv_gguf_iq3_s(w, q8, d8, n_in, n_out, y)
+pub fn (kt &KernelTable) qwen4_gemv_gguf_iq3_s(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, w u64, q8 u64, d8 u64, n_in i32, n_out i32, y u64) ! {
+	mut a0 := w
+	mut a1 := q8
+	mut a2 := d8
+	mut a3 := n_in
+	mut a4 := n_out
+	mut a5 := y
+	mut kernel_params := unsafe { [6]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+		kernel_params[4] = voidptr(&a4)
+		kernel_params[5] = voidptr(&a5)
+	}
+	drv.launch_kernel(kt.fn_qwen4_gemv_gguf_iq3_s, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
 }
 
 // qwen4_gemv_gguf_f32(w, x, n_in, n_out, y)
